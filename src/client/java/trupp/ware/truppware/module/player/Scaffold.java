@@ -9,6 +9,8 @@ import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.LiquidBlock;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
@@ -20,6 +22,7 @@ import trupp.ware.interfaces.IKeyMappingExt;
 import trupp.ware.truppware.module.Category;
 import trupp.ware.truppware.module.Module;
 import trupp.ware.truppware.module.settings.BooleanSetting;
+import trupp.ware.truppware.module.settings.NumberSetting;
 import trupp.ware.util.DirectionalInput;
 import trupp.ware.util.RotationUtil;
 
@@ -60,21 +63,155 @@ public class Scaffold extends Module {
     private boolean tellyHasJumped = false;
 
     public BooleanSetting telly = new BooleanSetting("Telly", false);
-    public BooleanSetting safeWalk = new BooleanSetting("SafeWalk", true);
+    // Sneak at EVERY edge. Off by default now — this is what made it crouch on every single block.
+    // The crouch that matters is the aim-not-ready one in the movement handler, which only fires
+    // for a genuine turn (first block / change of direction), the way a real player sneaks to line
+    // up and then just bridges.
+    public BooleanSetting safeWalk = new BooleanSetting("SafeWalk", false);
+    // Randomised gap between placements (ms). A scaffold that places on EVERY tick is a perfectly
+    // uniform 50ms cadence — the most obvious tell there is. This breaks that up.
+    public NumberSetting minPlaceDelay = new NumberSetting("MinPlaceDelay", 0, 300, 30, 5);
+    public NumberSetting maxPlaceDelay = new NumberSetting("MaxPlaceDelay", 0, 1000, 110, 5);
+    // Occasional longer hesitation + a varied click point on the block face.
+    public BooleanSetting humanize = new BooleanSetting("Humanize", true);
+    // How fast the aim turns onto the block. 1.0 = the tuned "nice, unhurried" feel; lower is lazier,
+    // higher snappier. Scales both the per-frame gain and the speed cap, in every rotation path.
+    public NumberSetting rotationSpeed = new NumberSetting("RotationSpeed", 0.3, 3.0, 1.0, 0.1);
+
+    /** Wall-clock time the next placement is allowed (ms). */
+    private long nextPlaceAt = 0L;
+
+    // Smoothly-wandering aim offset, held as a FRACTION (-0.8..0.8) rather than dan angle. It only
+    // becomes degrees at the point of use, scaled by how far we can deviate and still be on the block
+    // face — so the crosshair drifts like a real hand but is geometrically incapable of sliding off
+    // the target. Storing it as a fraction is what makes "human" and "never miss" compatible.
+    private float aimOffYaw, aimOffYawTarget;
+    private float aimOffPitch, aimOffPitchTarget;
+    private long  nextAimNoiseAt = 0L;
+
+    /** Angular error (deg) between the current aim and the block, refreshed every render frame. The
+     *  movement handler reads it to decide whether a crouch is actually warranted. */
+    private float aimErrDeg = 999f;
 
     public Scaffold() {
         super("Scaffold", Category.PLAYER, "Smart scaffold", GLFW.GLFW_KEY_X);
-        addSettings(telly, safeWalk);
+        addSettings(telly, safeWalk, minPlaceDelay, maxPlaceDelay, humanize, rotationSpeed);
     }
+
+    /**
+     * Gap until the next placement. Base is a fresh random value in [MinPlaceDelay, MaxPlaceDelay], so
+     * no two placements are spaced the same; Humanize adds an occasional longer pause, the way a real
+     * player's rhythm stutters every so often rather than running like a metronome.
+     */
+    private long nextPlaceDelay() {
+        long min = (long) Math.min(minPlaceDelay.getNum(), maxPlaceDelay.getNum());
+        long max = (long) Math.max(minPlaceDelay.getNum(), maxPlaceDelay.getNum());
+        long d = (max <= min) ? min : min + (long) (random.nextDouble() * (max - min));
+        if (humanize.isEnabled() && random.nextFloat() < 0.12f) {
+            d += 60 + (long) (random.nextDouble() * 120);  // ~12% of placements hesitate — unhurried
+        }
+        return d;
+    }
+
+    /**
+     * Nudge the click point around on the face instead of always hitting its exact mathematical
+     * centre — real players never click the same sub-pixel twice, and a constant dead-centre hit vec
+     * is itself a scaffold signature. The offset is applied on the two axes tangent to the face and
+     * kept well inside its bounds, so the block still lands in the same cell.
+     */
+    /**
+     * Advance the wandering aim offset. A fresh random anchor is picked every ~180-600ms and the live
+     * value eases toward it, so the drift is continuous and never snaps — a snap would read as a flick.
+     */
+    private void updateAimNoise() {
+        if (!humanize.isEnabled()) { aimOffYaw = 0f; aimOffPitch = 0f; return; }
+        long now = System.currentTimeMillis();
+        if (now >= nextAimNoiseAt) {
+            aimOffYawTarget   = (random.nextFloat() - 0.5f) * 1.9f;   // stays within +-0.95
+            aimOffPitchTarget = (random.nextFloat() - 0.5f) * 1.9f;
+            nextAimNoiseAt = now + 260 + (long) (random.nextDouble() * 640);
+        }
+        // Very slow ease -> the drift is an unhurried float across the face, never a twitch.
+        aimOffYaw   += (aimOffYawTarget   - aimOffYaw)   * 0.03f;
+        aimOffPitch += (aimOffPitchTarget - aimOffPitch) * 0.03f;
+    }
+
+    /**
+     * How many degrees the aim may deviate from the face centre and still land on the face, from this
+     * distance. Uses a quarter block (half of the face's half-width) so there's real margin left over
+     * for the placement raycast — this is the term that keeps the wander from ever missing.
+     */
+    private float aimSlack(Vec3 eye, Vec3 hit) {
+        double dist = Math.max(0.5, eye.distanceTo(hit));
+        return (float) Math.toDegrees(Math.atan2(0.25, dist));
+    }
+
+    // humanizeHit() lived here: it jittered the hit vector of a hand-built BlockHitResult so the click
+    // point wasn't always the exact face centre. It is gone because we no longer build the hit result
+    // at all — vanilla's own pick supplies it, and that one already varies naturally with the aim,
+    // which is both more convincing and guaranteed to agree with the rotation we send.
 
     public static boolean isEnabledStatic() { return enabled; }
 
+    /**
+     * Whether a block may legally be CLICKED as a placement support.
+     *
+     * <p>Every support test used to be a bare {@code !isAir()}, and that is the direct cause of Grim's
+     * AirLiquidPlace. That check fails a placement whose clicked block is air <em>or a liquid</em>
+     * server-side — and water and lava are not air, so a bare air test happily hands us a water block
+     * to build against. Replaceable blocks are the other half of it: short grass, snow layers, fire
+     * and vines aren't air either, but clicking one <em>replaces</em> it, so the block lands in the
+     * clicked cell instead of the one beside it. From that moment our idea of the world is wrong and
+     * every following placement is aimed at a block the server no longer has there — which is the
+     * same flag, one step removed.</p>
+     */
+    private boolean canPlaceAgainst(BlockPos pos) {
+        if (mc.level == null || pos == null) return false;
+        BlockState s = mc.level.getBlockState(pos);
+        if (s.isAir()) return false;
+        // Water / lava — the exact set Grim's Materials.isNoPlaceLiquid rejects.
+        if (s.getBlock() instanceof LiquidBlock) return false;
+        if (s.canBeReplaced()) return false;  // grass, snow layer, fire, vines...
+        return blocksMovement(pos);           // real geometry; slabs and stairs still qualify
+    }
+
+    /**
+     * Whether a block is solid enough to stand on or build against. {@code blocksMotion()} carries
+     * Mojang's soft-deprecation marker (it's an overridable delegate, not a scheduled removal), so it
+     * is called in exactly one place rather than sprayed across the module.
+     */
+    @SuppressWarnings("deprecation")
+    private boolean blocksMovement(BlockPos pos) {
+        if (mc.level == null || pos == null) return false;
+        return mc.level.getBlockState(pos).blocksMotion();
+    }
+
+    /** Whether a block can actually be placed INTO this cell (air, or something replaceable). */
+    private boolean isFree(BlockPos pos) {
+        if (mc.level == null || pos == null) return false;
+        BlockState s = mc.level.getBlockState(pos);
+        // isAir() is stated separately rather than leaning on air being flagged replaceable: this
+        // predicate gates whether we place at all, so it must not be able to fail closed.
+        return s.isAir() || s.canBeReplaced();
+    }
+
+    /** Drop the cached support so the next render frame rebuilds it from the current world. */
+    private void invalidateTarget() {
+        cachedSupport   = null;
+        cachedFace      = null;
+        cachedHitVec    = null;
+        targetPlacement = null;
+        lastFeet        = null;
+    }
+
     private enum BridgeDir {
-        NORTH(180f), NORTHEAST(-135f), EAST(-90f), SOUTHEAST(-45f),
-        SOUTH(0f), SOUTHWEST(45f), WEST(90f), NORTHWEST(135f);
+        NORTH(180f, false), NORTHEAST(-135f, true), EAST(-90f, false), SOUTHEAST(-45f, true),
+        SOUTH(0f, false),   SOUTHWEST(45f, true),   WEST(90f, false), NORTHWEST(135f, true);
 
         final float yaw;
-        BridgeDir(float yaw) { this.yaw = yaw; }
+        /** A diagonal heading never points at the face we have to click — see the aim note below. */
+        final boolean diagonal;
+        BridgeDir(float yaw, boolean diagonal) { this.yaw = yaw; this.diagonal = diagonal; }
     }
 
     @Override
@@ -87,6 +224,23 @@ public class Scaffold extends Module {
             // SafeWalk: sneak whenever a corner of our hitbox is over air, so a slightly-late
             // placement can't drop us off the edge.
             if (safeWalk.isEnabled() && isOnEdge()) moveEvent.setSneak(true);
+
+            // Rotate-before-place safety — but ONLY for a genuine turn. We crouch at an edge when the
+            // aim still has a real swing to make (the first block, or a change of direction). The
+            // small per-block correction that happens as we walk onto each new block settles in a
+            // frame or two and does NOT trigger a crouch. That's what kills the crouch-every-block
+            // flicker (which was also the likeliest source of the Simulation/GroundSpoof hits —
+            // every sneak toggle changes the hitbox height). Telly has its own jump logic, so skip.
+            //
+            // The same hold covers a placement delay that is still running. At default delays this
+            // never fires — the gap has already elapsed during the walk to the edge — so it does not
+            // reintroduce the crouch-on-every-block behaviour. It only engages once the delay is set
+            // longer than a block of travel, where the choice is between shuffling at the edge and
+            // walking off the end of the bridge.
+            if (!telly.isEnabled() && isOnEdge()
+                    && (aimErrDeg > 12f || System.currentTimeMillis() < nextPlaceAt)) {
+                moveEvent.setSneak(true);
+            }
 
             DirectionalInput input = moveEvent.getDirectionalInput();
             if (!input.isMoving()) return;
@@ -119,7 +273,10 @@ public class Scaffold extends Module {
             return;
         }
 
-        if (e instanceof EventRender) {
+        // EventFrame, not EventRender — the render event lives inside the HUD render and stops firing
+        // on F1, which froze the scaffold aim mid-turn. This fires every frame, and before the
+        // crosshair pick, so the rotation we settle here is the one mc.hitResult is picked with.
+        if (e instanceof EventFrame) {
             if (mc.player == null || mc.level == null) return;
 
             if (findBlockSlot() == -1) {
@@ -147,9 +304,13 @@ public class Scaffold extends Module {
                     player.getZ()
             );
 
+            // A cached support that is no longer a legal support must be rebuilt, not reused. This is
+            // what catches a support being broken out from under us, flooded, or rolled back by a
+            // server resync — all of which otherwise leave us clicking a block the server sees as air.
             boolean needRefresh = cachedSupport == null
                     || cachedHitVec == null
-                    || (targetPlacement != null && !mc.level.getBlockState(targetPlacement).isAir())
+                    || !canPlaceAgainst(cachedSupport)
+                    || (targetPlacement != null && !isFree(targetPlacement))
                     || (lastFeet == null || !lastFeet.equals(feet));
 
             if (needRefresh) {
@@ -170,7 +331,7 @@ public class Scaffold extends Module {
                     }
                     BlockPos placeCell = new BlockPos(aheadX, tellyLockedY, aheadZ);
 
-                    if (mc.level.getBlockState(placeCell).isAir()) {
+                    if (isFree(placeCell)) {
                         BlockPos[] supports = {
                                 placeCell.below(),
                                 placeCell.north(), placeCell.south(),
@@ -187,7 +348,7 @@ public class Scaffold extends Module {
                         double bestScore = -Double.MAX_VALUE;
 
                         for (int i = 0; i < supports.length; i++) {
-                            if (mc.level.getBlockState(supports[i]).isAir()) continue;
+                            if (!canPlaceAgainst(supports[i])) continue;
                             if (faces[i] == Direction.UP) continue;
 
                             int ox = supports[i].getX() - placeCell.getX();
@@ -208,7 +369,7 @@ public class Scaffold extends Module {
 
                         if (cachedSupport == null) {
                             BlockPos belowCell = placeCell.below();
-                            if (!mc.level.getBlockState(belowCell).isAir()) {
+                            if (canPlaceAgainst(belowCell)) {
                                 cachedSupport = belowCell;
                                 cachedFace = Direction.UP;
                                 cachedHitVec = Vec3.atCenterOf(belowCell).add(0, 0.5, 0);
@@ -226,7 +387,7 @@ public class Scaffold extends Module {
                                     int sx = (int) Math.round(placeCell.getX() + bx * dist);
                                     int sz = (int) Math.round(placeCell.getZ() + bz * dist);
                                     BlockPos farSupport = new BlockPos(sx, tellyLockedY, sz);
-                                    if (!mc.level.getBlockState(farSupport).isAir()) {
+                                    if (canPlaceAgainst(farSupport)) {
                                         int dxs = placeCell.getX() - farSupport.getX();
                                         int dzs = placeCell.getZ() - farSupport.getZ();
                                         Direction fFace;
@@ -240,10 +401,17 @@ public class Scaffold extends Module {
                                             fHit = Vec3.atCenterOf(farSupport)
                                                     .add(0, 0, fFace.getStepZ() * 0.5);
                                         }
+                                        // The block lands against the face we click, which for a support
+                                        // up to 3 cells away is NOT placeCell. Binding the target to the
+                                        // face keeps our model of the world honest — claiming placeCell
+                                        // here is what left the next frame aiming at a cell that never
+                                        // got filled, and clicking a cell that is still air.
+                                        BlockPos landsAt = farSupport.relative(fFace);
+                                        if (!isFree(landsAt)) break;
                                         cachedSupport = farSupport;
                                         cachedFace = fFace;
                                         cachedHitVec = fHit;
-                                        targetPlacement = placeCell;
+                                        targetPlacement = landsAt;
                                         break;
                                     }
                                 }
@@ -252,7 +420,7 @@ public class Scaffold extends Module {
                     }
                 } else {
                     BlockPos directBelow = feet.below();
-                    if (!mc.level.getBlockState(directBelow).isAir()) {
+                    if (canPlaceAgainst(directBelow)) {
                         cachedSupport = directBelow;
                         cachedFace = Direction.UP;
                         cachedHitVec = Vec3.atCenterOf(directBelow).add(0, 0.5, 0);
@@ -263,44 +431,54 @@ public class Scaffold extends Module {
                         BlockPos nearestBlock = findNearestBlock(feet);
                         if (nearestBlock != null) {
                             BlockPos placeAt = stepTowardFeet(nearestBlock, feet);
-                            if (placeAt != null && mc.level.getBlockState(placeAt).isAir()) {
+                            if (placeAt != null && isFree(placeAt)) {
                                 int dxs = placeAt.getX() - nearestBlock.getX();
                                 int dys = placeAt.getY() - nearestBlock.getY();
                                 int dzs = placeAt.getZ() - nearestBlock.getZ();
 
                                 Direction face;
-                                Vec3 hitVec;
+                                if (dys > 0)       face = Direction.UP;
+                                else if (dys < 0)  face = Direction.DOWN;
+                                else if (dxs != 0) face = dxs > 0 ? Direction.EAST  : Direction.WEST;
+                                else               face = dzs > 0 ? Direction.SOUTH : Direction.NORTH;
 
-                                if (dys > 0) {
-                                    face = Direction.UP;
-                                    hitVec = Vec3.atCenterOf(nearestBlock).add(0, 0.5, 0);
-                                } else if (dys < 0) {
-                                    face = Direction.DOWN;
-                                    hitVec = Vec3.atCenterOf(nearestBlock).add(0, -0.5, 0);
-                                } else if (dxs != 0) {
-                                    Direction sideDir = dxs > 0 ? Direction.EAST : Direction.WEST;
-                                    face = sideDir;
-                                    hitVec = Vec3.atCenterOf(nearestBlock).add(sideDir.getStepX() * 0.5, 0, 0);
-                                } else {
-                                    Direction sideDir = dzs > 0 ? Direction.SOUTH : Direction.NORTH;
-                                    face = sideDir;
-                                    hitVec = Vec3.atCenterOf(nearestBlock).add(0, 0, sideDir.getStepZ() * 0.5);
+                                // stepTowardFeet is allowed to return a DIAGONAL neighbour, but a click
+                                // only ever fills the cell directly across the face — so for a diagonal
+                                // the block did not land where we recorded it. The next frame then aimed
+                                // at a cell that was still air and clicked a support that had already
+                                // moved on. Bind the target to the face instead of trusting placeAt, so
+                                // the two can never disagree.
+                                BlockPos landsAt = nearestBlock.relative(face);
+                                if (isFree(landsAt)) {
+                                    cachedSupport = nearestBlock;
+                                    cachedFace = face;
+                                    cachedHitVec = Vec3.atCenterOf(nearestBlock)
+                                            .add(face.getStepX() * 0.5,
+                                                 face.getStepY() * 0.5,
+                                                 face.getStepZ() * 0.5);
+                                    targetPlacement = landsAt;
                                 }
-
-                                cachedSupport = nearestBlock;
-                                cachedFace = face;
-                                cachedHitVec = hitVec;
-                                targetPlacement = placeAt;
                             }
                         }
                     }
                 }
 
                 if (!telly.isEnabled()) {
-                    BridgeDir newBridgeDir = getBridgeDirection(player);
-                    if (newBridgeDir != null && newBridgeDir != lockedBridgeDirEnum) {
-                        lockedBridgeDirEnum = newBridgeDir;
-                        lockedYaw = newBridgeDir.yaw;
+                    Float faceYaw = getBridgeFaceYaw(player);
+                    if (faceYaw != null) {
+                        // HYSTERESIS. A bucket edge sits 22.5 degrees from its centre, so a heading
+                        // wobbling on the line — which is exactly what a hand on the keys produces —
+                        // would re-bucket on every refresh and swing the lock 45 degrees back and
+                        // forth. Only re-lock once the heading is clearly inside a different bucket;
+                        // below that we are still on the direction we committed to.
+                        boolean first = lockedBridgeDirEnum == null;
+                        boolean moved = !first
+                                && Math.abs(wrapDegrees(faceYaw - lockedBridgeDirEnum.yaw)) > 30f;
+                        if (first || moved) {
+                            BridgeDir newBridgeDir = yawToBridgeDir(faceYaw);
+                            lockedBridgeDirEnum = newBridgeDir;
+                            lockedYaw = newBridgeDir.yaw;
+                        }
                     }
                 } else {
                     lockedBridgeDirEnum = null;
@@ -311,8 +489,8 @@ public class Scaffold extends Module {
                 LocalPlayer p = mc.player;
 
                 if (pendingStackBase != null
-                        && !mc.level.getBlockState(pendingStackBase).isAir()
-                        && mc.level.getBlockState(pendingStackBase.above()).isAir()) {
+                        && canPlaceAgainst(pendingStackBase)
+                        && isFree(pendingStackBase.above())) {
 
                     Vec3 eye = p.getEyePosition(1.0f);
                     Vec3 topHit = Vec3.atCenterOf(pendingStackBase).add(0, 0.5, 0);
@@ -393,14 +571,46 @@ public class Scaffold extends Module {
             double dz = cachedHitVec.z - eyePos.z;
             double distXZ = Math.sqrt(dx * dx + dz * dz);
 
+            float trueYaw = (float) (Math.toDegrees(Math.atan2(dz, dx)) - 90.0f);
+
+            // Which yaw we hold is decided by the HEADING, never per frame.
+            //
+            // A cardinal bridge keeps the compass value, dead still — the support is straight behind
+            // us, so the heading already points at its face. (Testing per frame whether the lock
+            // "still hits" was a mistake: the true yaw to a face centre swings well over ten degrees
+            // just from walking across one block, so the test kept failing and passing and the aim
+            // hunted between two targets. That was the sliding.)
+            //
+            // A diagonal keeps the true yaw instead, because there the compass heading points at the
+            // corner and never at a face. A click only ever fills the cell across a face, so a
+            // diagonal cell is unreachable in one placement and the support is always an ORTHOGONAL
+            // neighbour sitting 18-45 degrees off the heading. Aiming at the heading there meant the
+            // ray missed, and since we don't place until the aim lands, it just crouched forever.
+            //
+            // Keying off the heading makes the choice constant for a whole bridge, so neither case
+            // can oscillate.
             float targetYaw;
-            if (lockedBridgeDirEnum != null) {
+            if (lockedBridgeDirEnum != null && !lockedBridgeDirEnum.diagonal) {
                 targetYaw = lockedYaw;
             } else {
-                targetYaw = (float) (Math.toDegrees(Math.atan2(dz, dx)) - 90.0f);
+                targetYaw = trueYaw;
             }
 
             float targetPitch = (float) (-Math.toDegrees(Math.atan2(dy, distXZ)));
+
+            // Human wander, bounded to the face so it can never cost us the placement.
+            // LOCKED-BRIDGE MODE IS EXEMPT: once we've locked onto one of the eight compass headings
+            // the whole point is that the aim is rock-steady on it, so it gets no wander on either
+            // axis and stays perfectly consistent. That still holds on the frames where the lock
+            // yields to the true yaw above — yielding is about accuracy, not about loosening up, so
+            // it stays deterministic either way. Free aiming gets the full drift.
+            if (lockedBridgeDirEnum == null) {
+                updateAimNoise();
+                float slack = aimSlack(eyePos, cachedHitVec);
+                targetYaw   += aimOffYaw   * slack;
+                targetPitch += aimOffPitch * slack;
+            }
+
             targetPitch = Math.max(-90f, Math.min(90f, targetPitch));
 
             float yawDiff = wrapDegrees(targetYaw - currentYaw);
@@ -408,6 +618,7 @@ public class Scaffold extends Module {
 
             float absYaw = Math.abs(yawDiff);
             float absPitch = Math.abs(pitchDiff);
+            aimErrDeg = (float) Math.sqrt(yawDiff * yawDiff + pitchDiff * pitchDiff);
 
             if (lockedBridgeDirEnum != null) {
                 boolean panic = false;
@@ -416,7 +627,7 @@ public class Scaffold extends Module {
                         mc.player.getY() - 0.05,
                         mc.player.getZ());
 
-                if (mc.level.getBlockState(curFeet.below()).isAir()) panic = true;
+                if (!blocksMovement(curFeet.below())) panic = true;
 
                 Vec3 mo = mc.player.getDeltaMovement();
                 if (!panic && mo.lengthSqr() > 0.01) {
@@ -424,24 +635,33 @@ public class Scaffold extends Module {
                             mc.player.getX() + mo.x * 3,
                             mc.player.getY() - 0.05,
                             mc.player.getZ() + mo.z * 3);
-                    if (mc.level.getBlockState(ahead.below()).isAir()) panic = true;
+                    if (!blocksMovement(ahead.below())) panic = true;
                 }
 
-                float speedMult = panic ? 1.6f : 1.0f;
-                float maxYaw = panic ? 14f : 7f;
-                float maxPitch = panic ? 14f : 7f;
+                float rs = (float) rotationSpeed.getNum();
+                float speedMult = (panic ? 1.6f : 1.0f) * rs;
+                // Caps re-rolled per frame so a capped step is never the same twice (see the
+                // DuplicateRotPlace note in the free-aim path). The locked HEADING itself stays
+                // exact — only the speed of the approach to it varies, so it still reads as "locked".
+                float capJit = 0.88f + random.nextFloat() * 0.24f;
+                float maxYaw = (panic ? 14f : 7f) * rs * capJit;
+                float maxPitch = (panic ? 14f : 7f) * rs * capJit;
 
-                float yawNoise = 0f;
-                if (absYaw > 5f && !panic) {
-                    yawNoise = (random.nextFloat() - 0.5f) * 0.3f;
-                }
-
+                // No jitter here by design: while locked to a compass heading the aim is meant to sit
+                // dead-still on it, so this path stays fully deterministic.
                 if (absYaw < 0.5f) {
-                    currentYaw = targetYaw;
+                    // STEP the remaining error, never assign the target. currentYaw accumulates the
+                    // way a real client's yaw does (vanilla never wraps it), while lockedYaw is a
+                    // wrapped compass heading — so assigning it here turned an approach from below
+                    // -180 into a +360 leap on the wire: bridge north, arrive at -179.7, snap to
+                    // +180. That single ~360 delta after a run of tiny ones is exactly Grim's
+                    // AimModulo360 signature ("only a client that % 360's its yaw can do this").
+                    // Adding the wrapped error lands on the same direction with no discontinuity.
+                    currentYaw += yawDiff;
                     yawVelocity = 0f;
                 } else {
                     float yawSpeed = Math.min(absYaw * 0.14f * speedMult, maxYaw);
-                    float yawAccel = (yawDiff > 0 ? yawSpeed : -yawSpeed) + yawNoise;
+                    float yawAccel = (yawDiff > 0 ? yawSpeed : -yawSpeed);
                     yawVelocity = yawVelocity * 0.70f + yawAccel * 0.32f;
                     if (Math.abs(yawVelocity) > Math.abs(yawDiff)) yawVelocity = yawDiff;
                     currentYaw += yawVelocity;
@@ -467,8 +687,10 @@ public class Scaffold extends Module {
             }
 
             if (absYaw < 1.5f && absPitch < 1.5f) {
-                yawVelocity *= 0.5f;
-                pitchVelocity *= 0.5f;
+                // Bleed off speed gently on arrival instead of halving it, so the crosshair coasts to
+                // a stop the way a hand does rather than stopping dead the instant it's close.
+                yawVelocity *= 0.72f;
+                pitchVelocity *= 0.72f;
                 currentYaw += yawVelocity;
                 currentPitch += pitchVelocity;
                 currentYaw = snapGcd(currentYaw);
@@ -477,14 +699,37 @@ public class Scaffold extends Module {
                 return;
             }
 
-            float yawSpeed = Math.min(absYaw * 0.25f, 12f);
-            float pitchSpeed = Math.min(absPitch * 0.2f, 10f);
+            // Per-frame variation in the turn rate. A fixed proportional gain produces a mathematically
+            // smooth, perfectly repeatable approach curve; re-rolling the gain and the momentum blend
+            // every frame gives the slightly uneven acceleration a hand actually makes. It still
+            // converges, and the overshoot clamp below is untouched, so accuracy is unaffected.
+            //
+            // The turn is governed by RotationSpeed and is deliberately human — it eases in rather
+            // than snapping. An EDGE no longer speeds it up: reaching one before the aim is ready
+            // just crouches us until it is (see the movement handler), so there's nothing to rush.
+            // Only being already AIRBORNE — past saving by a crouch — kicks in a boost, as a last
+            // resort to get the block down before we drop.
+            float rs = (float) rotationSpeed.getNum();
+            boolean airborne = !player.onGround();
+            float boost = airborne ? 2.0f : 1.0f;
+
+            float hz = humanize.isEnabled() ? random.nextFloat() : 0.5f;
+            float hp = humanize.isEnabled() ? random.nextFloat() : 0.5f;
+
+            // The speed CAP is re-rolled every frame too. A fixed cap meant that during any real turn
+            // the step was exactly the cap, tick after tick — an identical yaw delta at consecutive
+            // placements, which is precisely what Grim's DuplicateRotPlace looks for. Wobbling the
+            // cap by ±12% (far more than the rotation GCD) means no two deltas can ever match.
+            float yawSpeed = Math.min(absYaw * (0.11f + hz * 0.12f) * rs * boost,
+                    (airborne ? 14f : 8f) * rs * (0.88f + hz * 0.24f));
+            float pitchSpeed = Math.min(absPitch * (0.09f + hp * 0.10f) * rs * boost,
+                    (airborne ? 13f : 7.5f) * rs * (0.88f + hp * 0.24f));
 
             float yawAccel = yawDiff > 0 ? yawSpeed : -yawSpeed;
             float pitchAccel = pitchDiff > 0 ? pitchSpeed : -pitchSpeed;
 
-            yawVelocity = yawVelocity * 0.35f + yawAccel * 0.4f;
-            pitchVelocity = pitchVelocity * 0.35f + pitchAccel * 0.4f;
+            yawVelocity = yawVelocity * (0.62f + hz * 0.14f) + yawAccel * (0.18f + hz * 0.11f);
+            pitchVelocity = pitchVelocity * (0.62f + hp * 0.14f) + pitchAccel * (0.18f + hp * 0.11f);
 
             if (Math.abs(yawVelocity) > Math.abs(yawDiff)) yawVelocity = yawDiff;
             if (Math.abs(pitchVelocity) > Math.abs(pitchDiff)) pitchVelocity = pitchDiff;
@@ -521,7 +766,7 @@ public class Scaffold extends Module {
                 return;
             }
 
-            if (!mc.level.getBlockState(below).isAir()) return;
+            if (!isFree(below)) return;
             if (cachedSupport == null || cachedHitVec == null || cachedFace == null) return;
 
             placeBlock(player, slot);
@@ -534,7 +779,10 @@ public class Scaffold extends Module {
 
         if (absDelta < 0.15f) {
             float settled = current + velocity * 0.5f;
-            return new float[]{ Math.abs(velocity) < 0.1f ? target : settled, velocity * 0.4f };
+            // current + delta, not target — see the AimModulo360 note in the locked-bridge path. The
+            // telly targets are wrapped values too, so assigning one straight onto an accumulated
+            // yaw is the same ~360 leap across the +-180 seam.
+            return new float[]{ Math.abs(velocity) < 0.1f ? current + delta : settled, velocity * 0.4f };
         }
 
         float t = Math.min(absDelta / 140f, 1.0f);
@@ -552,24 +800,23 @@ public class Scaffold extends Module {
         return new float[]{ current + newVel, newVel };
     }
 
-    private BridgeDir getBridgeDirection(LocalPlayer player) {
+    /**
+     * The raw yaw we should be FACING while bridging — opposite our travel. Returns null when there
+     * is nothing new to say (standing still with a lock already held), so the caller keeps what it
+     * has instead of re-deriving a heading from noise.
+     */
+    private Float getBridgeFaceYaw(LocalPlayer player) {
         Vec3 motion = player.getDeltaMovement();
         double mx = motion.x;
         double mz = motion.z;
 
         if (Math.abs(mx) < 0.05 && Math.abs(mz) < 0.05) {
-            if (lockedBridgeDirEnum != null) return lockedBridgeDirEnum;
-            float yaw = wrapDegrees(player.getYRot());
-            return yawToBridgeDir(yaw);
+            if (lockedBridgeDirEnum != null) return null;   // barely moving: hold the current lock
+            return wrapDegrees(player.getYRot());
         }
 
-        double angle = Math.toDegrees(Math.atan2(mz, mx));
-        float motionYaw = (float)(angle - 90.0);
-        motionYaw = wrapDegrees(motionYaw);
-
-        float bridgeFaceYaw = wrapDegrees(motionYaw + 180f);
-
-        return yawToBridgeDir(bridgeFaceYaw);
+        float motionYaw = wrapDegrees((float) (Math.toDegrees(Math.atan2(mz, mx)) - 90.0));
+        return wrapDegrees(motionYaw + 180f);
     }
 
     private BridgeDir yawToBridgeDir(float yaw) {
@@ -656,8 +903,8 @@ public class Scaffold extends Module {
 
     private void placeStackOnTop(LocalPlayer player, int slot, BlockPos base) {
         BlockPos stackCell = base.above();
-        if (!mc.level.getBlockState(stackCell).isAir()) return;
-        if (mc.level.getBlockState(base).isAir()) return;
+        if (!isFree(stackCell)) return;
+        if (!canPlaceAgainst(base)) return;
 
         Vec3 stackHit = Vec3.atCenterOf(base).add(0, 0.5, 0);
 
@@ -755,16 +1002,88 @@ public class Scaffold extends Module {
     }
 
     private void placeBlock(LocalPlayer player, int slot) {
-        if (!isAimedAtTargetTolerant(player)) return;
+        if (cachedSupport == null || cachedFace == null || cachedHitVec == null) return;
+
+        // LAST-MOMENT VALIDATION, immediately before the packet leaves. The cache is built on a render
+        // frame and by now can be several frames — and a rotation wait — old. In that window the
+        // support can be mined out, flooded, or rolled back by a server resync, and the cell we're
+        // filling can already be occupied. Clicking anyway is precisely what Grim's AirLiquidPlace
+        // fails ("placed against an invalid support"), so re-check the world instead of trusting the
+        // cache, and drop the target so the next frame rebuilds it honestly.
+        if (!canPlaceAgainst(cachedSupport) || !isFree(cachedSupport.relative(cachedFace))) {
+            invalidateTarget();
+            return;
+        }
+
+        // ROTATE BEFORE PLACING. We only place once the aim has genuinely settled on the block. If it
+        // hasn't yet and we're on the ground, we WAIT — the movement handler crouches us at an edge
+        // meanwhile, so waiting can't drop us. The one exception is already being airborne: a crouch
+        // can't save us there, so as a last resort we place regardless if the block is in reach.
+        boolean aimed = isAimedAtTargetTolerant(player);
+        if (!aimed) {
+            if (player.onGround()) return;
+            if (player.getEyePosition(1.0f).distanceTo(cachedHitVec) > 5.0) return;
+        }
+
+        // Randomised cadence. This gate used to also bypass on isOnEdge(), which made it dead code:
+        // placeBlock is only ever reached with air under our centre, so we are ALWAYS on an edge by
+        // the time we get here and the delay never applied once. It now applies whenever we still
+        // have ground under us — being AIRBORNE is the one real emergency, since no amount of
+        // sneaking saves us there.
+        //
+        // At sane values this costs nothing: a block of travel is ~175ms sprinting, so a 30-110ms gap
+        // has already elapsed while walking to the edge. It only bites once the delay is longer than
+        // the walk, which is exactly when you want to see it — and the movement handler then sneaks
+        // us through the wait, so a long delay costs speed instead of the drop.
+        if (player.onGround() && System.currentTimeMillis() < nextPlaceAt) return;
+
+        // PLACE THROUGH THE VANILLA INPUT PATH, exactly like a player pressing right-click.
+        //
+        // The old call handed useItemOn a hit result we built ourselves: our chosen face, our own
+        // hit vector. Nothing forced that to agree with the rotation we were actually sending, and
+        // any disagreement between "where the packet says I clicked" and "where the server's own
+        // raycast from my yaw/pitch lands" is a free flag — it is the mismatch, not the timing, that
+        // scaffold checks look for.
+        //
+        // mc.hitResult is vanilla's own pick, and GameRendererMixin already computes it from
+        // RotationUtil's server rotation, so it IS the server's raycast. Clicking the use key makes
+        // vanilla build the packet from that same result, so the click and the rotation can no longer
+        // disagree. EventTick PRE runs at Minecraft.tick() HEAD, ahead of handleKeybinds(), so the
+        // click is consumed on this tick — no lost placement.
+        if (!(mc.hitResult instanceof BlockHitResult bhr)
+                || bhr.getType() != HitResult.Type.BLOCK
+                || !bhr.getBlockPos().equals(cachedSupport)
+                || bhr.getDirection() != cachedFace) {
+            // Vanilla isn't looking where we planned yet. Waiting is safe — the movement handler is
+            // crouching us at the edge — and it is the whole point: we only ever click when the
+            // client's real crosshair is already on the block.
+            return;
+        }
 
         switchSlot(slot);
-        player.setShiftKeyDown(true);
 
-        BlockHitResult hit = new BlockHitResult(cachedHitVec, cachedFace, cachedSupport, false);
-        mc.gameMode.useItemOn(player, InteractionHand.MAIN_HAND, hit);
-        player.swing(InteractionHand.MAIN_HAND);
+        // SEND THE ROTATION THE CLICK WAS AIMED WITH — this is what RotationPlace actually measures.
+        //
+        // Grim ray-traces the placement against the rotation in the flying packet that FOLLOWS it,
+        // and accepts only that yaw/pitch or the previous packet's. Our problem was that hitResult
+        // is produced by pick(), which runs earlier in a frame than the render event we aim on, so
+        // the block we clicked was chosen with one rotation while the flying packet later in this
+        // tick carried a newer one. Neither the check's `yaw` nor its `lastYaw` is that intermediate
+        // value, so the ray it casts is one Scaffold frame off the ray we actually clicked along —
+        // and at up to 14 degrees a frame that is easily a whole block wide at reach. Vanilla has
+        // the same one-frame skew, but a hand moves one or two degrees in a frame, not fourteen.
+        //
+        // Pinning to the pick rotation makes the sent ray the clicked ray by construction: vanilla's
+        // own pick already found this block along it, inside the 4.5 interaction range the check
+        // uses. It costs one tick of aiming lag on placement ticks and nothing else — the next
+        // render frame carries on from currentYaw as usual.
+        RotationUtil.set(RotationUtil.pickYaw, RotationUtil.pickPitch);
 
-        player.setShiftKeyDown(false);
+        // No manual swing: vanilla swings for us when the placement succeeds, and doing both sends a
+        // duplicate animation. No sneak either — that only existed to stop the hand-built hit result
+        // opening a container, and a real bridging player doesn't sneak to place.
+        ((IKeyMappingExt) mc.options.keyUse).truppware$click();
+        nextPlaceAt = System.currentTimeMillis() + nextPlaceDelay();
     }
 
     private BlockPos findNearestBlock(BlockPos feet) {
@@ -775,7 +1094,9 @@ public class Scaffold extends Module {
             for (int dz = -4; dz <= 4; dz++) {
                 for (int dy = -3; dy <= 0; dy++) {
                     BlockPos pos = feet.offset(dx, dy, dz);
-                    if (mc.level.getBlockState(pos).isAir()) continue;
+                    // Not just "not air" — a water surface or a patch of grass is not something we can
+                    // build against, and picking one is how we ended up clicking air server-side.
+                    if (!canPlaceAgainst(pos)) continue;
 
                     double d = pos.distSqr(feet);
                     if (d < bestDist) {
@@ -802,31 +1123,31 @@ public class Scaffold extends Module {
 
         if (absX >= absZ && sx != 0) {
             candidate = from.offset(sx, 0, 0);
-            if (mc.level.getBlockState(candidate).isAir() && candidate.getY() <= feet.getY()) {
+            if (isFree(candidate) && candidate.getY() <= feet.getY()) {
                 return candidate;
             }
         }
         if (sz != 0) {
             candidate = from.offset(0, 0, sz);
-            if (mc.level.getBlockState(candidate).isAir() && candidate.getY() <= feet.getY()) {
+            if (isFree(candidate) && candidate.getY() <= feet.getY()) {
                 return candidate;
             }
         }
         if (sx != 0) {
             candidate = from.offset(sx, 0, 0);
-            if (mc.level.getBlockState(candidate).isAir() && candidate.getY() <= feet.getY()) {
+            if (isFree(candidate) && candidate.getY() <= feet.getY()) {
                 return candidate;
             }
         }
         if (sx != 0 && sz != 0) {
             candidate = from.offset(sx, 0, sz);
-            if (mc.level.getBlockState(candidate).isAir() && candidate.getY() <= feet.getY()) {
+            if (isFree(candidate) && candidate.getY() <= feet.getY()) {
                 return candidate;
             }
         }
         if (sy > 0) {
             candidate = from.above();
-            if (mc.level.getBlockState(candidate).isAir() && candidate.getY() <= feet.getY()) {
+            if (isFree(candidate) && candidate.getY() <= feet.getY()) {
                 return candidate;
             }
         }
@@ -860,7 +1181,9 @@ public class Scaffold extends Module {
     }
 
     private boolean solid(double x, double y, double z) {
-        return !mc.level.getBlockState(BlockPos.containing(x, y, z)).isAir();
+        // blocksMotion, not !isAir — water and grass hold nobody up, and treating them as ground was
+        // why we never sneaked when a corner of the hitbox hung over a pool.
+        return blocksMovement(BlockPos.containing(x, y, z));
     }
 
     /** The real per-mouse-count rotation step for the player's sensitivity (Grim's GCD). */
@@ -878,13 +1201,11 @@ public class Scaffold extends Module {
     }
 
     private void switchSlot(int slot) {
-        try {
-            java.lang.reflect.Field f = mc.player.getInventory().getClass().getDeclaredField("selected");
-            f.setAccessible(true);
-            f.set(mc.player.getInventory(), slot);
-        } catch (Exception ex) {
-            ex.printStackTrace();
-        }
+        if (mc.player == null || slot < 0 || slot > 8) return;
+        // The old reflection looked up a field named "selected"; in 1.21 it's "selectedSlot", so this
+        // threw (and printed a stack trace) on EVERY placement. setSelectedSlot is the working
+        // equivalent and applies immediately. (Same fix as AutoMace/ShieldBreaker/AutoAnchor.)
+        mc.player.getInventory().setSelectedSlot(slot);
         ((IKeyMappingExt) mc.options.keyHotbarSlots[slot]).truppware$click();
     }
 
@@ -925,6 +1246,10 @@ public class Scaffold extends Module {
         groundTicks = 0;
         airTicks = 0;
         ticksSinceLastPlace = 999;
+        nextPlaceAt = 0L;
+        aimOffYaw = 0f; aimOffYawTarget = 0f;
+        aimOffPitch = 0f; aimOffPitchTarget = 0f;
+        nextAimNoiseAt = 0L;
     }
 
     @Override
@@ -950,5 +1275,9 @@ public class Scaffold extends Module {
         groundTicks = 0;
         airTicks = 0;
         ticksSinceLastPlace = 999;
+        nextPlaceAt = 0L;
+        aimOffYaw = 0f; aimOffYawTarget = 0f;
+        aimOffPitch = 0f; aimOffPitchTarget = 0f;
+        nextAimNoiseAt = 0L;
     }
 }

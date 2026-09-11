@@ -33,8 +33,10 @@ public class Backtrack extends Module {
     private boolean releasing = false;
     public double dis = 0;
     private final List<Packet<?>> heldPackets = new ArrayList<>();
-    public NumberSetting range = new NumberSetting("Range", 1, 6, 3, 0.5);
-    public NumberSetting maxHoldTime = new NumberSetting("MaxHoldTime", 100, 1000, 500, 50);
+    /** Safety cap — a long hold on a busy target can otherwise pile up a lot of packets. */
+    private static final int MAX_HELD = 256;
+    public NumberSetting range = new NumberSetting("Range", 1, 8, 4, 0.5);
+    public NumberSetting maxHoldTime = new NumberSetting("MaxHoldTime", 100, 10000, 800, 50);
     public Backtrack() {
         super("Backtrack", Category.COMBAT, "Delays target movement packets to hit old positions", GLFW.GLFW_KEY_UNKNOWN);
         addSettings(range, maxHoldTime);
@@ -113,6 +115,25 @@ public class Backtrack extends Module {
                 if (!active) return;
                 Entity target = currentTarget;
                 if (target == null) return;
+                if (heldPackets.size() >= MAX_HELD) return;   // over cap -> let it through
+                // --- 1.21's PRIMARY entity position sync. This has to be held or the server keeps
+                //     snapping the target back to its true position and the backtrack does nothing. ---
+                if (packet instanceof ClientboundEntityPositionSyncPacket syncPacket) {
+                    if (syncPacket.id() == target.getId()) {
+                        realPosition = syncPacket.values().position();
+                        heldPackets.add(packet);
+                        e.canceled = true;
+                        return;
+                    }
+                }
+                // --- Head rotation: held alongside the body so the model doesn't half-update. ---
+                if (packet instanceof ClientboundRotateHeadPacket headPacket) {
+                    if (headPacket.getEntity(mc.level) == target) {
+                        heldPackets.add(packet);
+                        e.canceled = true;
+                        return;
+                    }
+                }
                 // --- Target move packet: track real position + hold ---
                 if (packet instanceof ClientboundMoveEntityPacket movePacket) {
                     Entity packetEntity = movePacket.getEntity(mc.level);
@@ -203,6 +224,13 @@ public class Backtrack extends Module {
     // ========================
     private Entity findTarget() {
         if (mc.player == null || mc.level == null) return null;
+        // Prefer Aura's locked target. Aura aims silently, so the real crosshair never points at who
+        // we're actually fighting — the hitResult path below would keep missing them.
+        if (Aura.enabled && Aura.currentTarget != null
+                && !Aura.currentTarget.isDeadOrDying()
+                && mc.player.distanceTo(Aura.currentTarget) <= range.getNum()) {
+            return Aura.currentTarget;
+        }
         HitResult hit = mc.hitResult;
         if (hit instanceof EntityHitResult eResult) {
             if (eResult.getEntity() instanceof LivingEntity target && target != mc.player) {

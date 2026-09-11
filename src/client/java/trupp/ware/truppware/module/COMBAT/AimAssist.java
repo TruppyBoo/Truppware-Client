@@ -11,6 +11,7 @@ import trupp.ware.event.events.EventRender;
 import trupp.ware.event.events.Timing;
 import trupp.ware.truppware.module.Category;
 import trupp.ware.truppware.module.Module;
+import trupp.ware.truppware.module.settings.BooleanSetting;
 import trupp.ware.truppware.module.settings.NumberSetting;
 
 import java.util.Comparator;
@@ -30,9 +31,12 @@ public class AimAssist extends Module {
     public NumberSetting range = new NumberSetting("Range", 1, 10, 5, 0.1);
     public NumberSetting strength = new NumberSetting("Strength", 0.1, 10.0, 3.0, 0.1);
     public NumberSetting fov = new NumberSetting("FOV", 10, 180, 90, 5);
+    // Always ON = aim even when you're NOT holding left-click (passive aim assist). OFF = only assist
+    // while the attack button is held (default).
+    public BooleanSetting always = new BooleanSetting("Always", false);
     public AimAssist() {
         super("AimAssist", Category.COMBAT, "Human-like smooth aim", -1);
-        addSettings(range, strength, fov);
+        addSettings(range, strength, fov, always);
     }
 
     private boolean isInFov(Player target) {
@@ -60,7 +64,8 @@ public class AimAssist extends Module {
     public void onEvent(Event event, Timing time) {
         if (!(event instanceof EventRender)) return;
         if (mc.player == null || mc.level == null) return;
-        if (!mc.mouseHandler.isLeftPressed()) return;
+        // With Always on, don't require the attack button to be held.
+        if (!always.isEnabled() && !mc.mouseHandler.isLeftPressed()) return;
         Player target = getTarget();
         if (target == null) return;
 

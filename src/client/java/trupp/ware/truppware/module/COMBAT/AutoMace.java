@@ -33,7 +33,6 @@ public class AutoMace extends Module {
 
         if (!(mc.player.fallDistance > 0.1f) || target == null) {
             if (switched) {
-                if (conflictingAction()) return;   // wait for a quiet tick to swap back (PacketOrderE)
                 switchSlot(previousSlot);
                 flushCarriedItem();
                 previousSlot = -1;
@@ -46,11 +45,9 @@ public class AutoMace extends Module {
         if (maceSlot == -1) return;
 
         if (!switched && !ShieldBreaker.shield) {
-            // Grim PacketOrderE flags a held-slot change that shares a tick with an attack/use. Our
-            // switch's packet is normally flushed by the next attack (bundling it with the attack), so
-            // only switch on a QUIET tick — Aura runs before us, so Aura.attacking tells us it hit this
-            // tick — then flush the slot packet ourselves right now so no later attack carries it.
-            if (conflictingAction()) return;
+            // Instant: we run BEFORE Aura this tick (see Manager order), so our slot change is the
+            // first packet of the group — ahead of Aura's attack — which keeps it out of Grim
+            // PacketOrderE. Flush it as its own packet right after the swap to lock that ordering.
             previousSlot = mc.player.getInventory().getSelectedSlot();
             switchSlot(maceSlot);
             flushCarriedItem();
@@ -86,21 +83,15 @@ public class AutoMace extends Module {
         return null;
     }
 
-    /** True on a tick that already carries a conflicting action, so changing the held slot now would
-     *  trip Grim PacketOrderE. Aura runs before us each tick, so Aura.attacking means it hit this tick. */
-    private boolean conflictingAction() {
-        return mc.player.isUsingItem() || (Aura.enabled && Aura.attacking);
-    }
-
-    /** Send the held-item-change packet now (its own packet on this quiet tick) so a later attack
-     *  doesn't flush it bundled with the attack -> avoids PacketOrderE. */
+    /** Send the held-item-change packet now (its own packet, before any attack) so the slot change
+     *  doesn't get flushed bundled with a later attack -> avoids PacketOrderE. */
     private void flushCarriedItem() {
         if (mc.gameMode instanceof IMultiPlayerGameModeExt ext) ext.truppware$ensureCarriedItem();
     }
 
     private void switchSlot(int slot) {
-        // (Original used reflection on a "selected" field — that's "selectedSlot" in 1.21 and threw
-        // every call, so it never actually swapped. setSelectedSlot is the working equivalent.)
+        // (Original used reflection on a "selected" field — that's "selfectedSlot" in 1.21 and threw
+        // every call, so it never actually swapped. setSelecfdtedSlot is the working equivalent.)
         if (mc.player == null || slot < 0 || slot > 8) return;
         mc.player.getInventory().setSelectedSlot(slot);
     }

@@ -14,7 +14,6 @@ public class ShieldDestroyer extends Module {
     public NumberSetting clicks = new NumberSetting("clicks", 1, 100, 3, 1);
 
     public static ShieldDestroyer INSTANCE;
-    public static boolean enabled;
 
     public ShieldDestroyer() {
         super("ShieldDestroyer", Category.COMBAT, "Lets AutoMace burst-click to break shields", -1);
@@ -22,18 +21,13 @@ public class ShieldDestroyer extends Module {
         INSTANCE = this;
     }
 
-    /** Clicks AutoMace should fire per window: the configured burst when this is on, otherwise 1. */
+    /**
+     * Clicks AutoMace should fire per window: the configured burst when this module is on, otherwise 1.
+     * Reads the module's live {@code toggled} state rather than a flag set in onEnable() — config load
+     * restores modules with setToggled() WITHOUT calling onEnable(), so an onEnable flag would stay
+     * false until you manually re-toggled it every game. {@code toggled} is always correct.
+     */
     public static int clickCount() {
-        return (enabled && INSTANCE != null) ? (int) INSTANCE.clicks.getNum() : 1;
-    }
-
-    @Override
-    public void onEnable() {
-        enabled = true;
-    }
-
-    @Override
-    public void OnDisable() {
-        enabled = false;
+        return (INSTANCE != null && INSTANCE.toggled) ? (int) INSTANCE.clicks.getNum() : 1;
     }
 }

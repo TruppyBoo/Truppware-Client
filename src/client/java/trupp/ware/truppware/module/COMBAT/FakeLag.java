@@ -5,6 +5,7 @@ import net.minecraft.network.protocol.common.ClientboundDisconnectPacket;
 import net.minecraft.network.protocol.game.*;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import org.lwjgl.glfw.GLFW;
 import trupp.ware.event.Event;
@@ -12,32 +13,141 @@ import trupp.ware.event.events.*;
 import trupp.ware.truppware.module.Category;
 import trupp.ware.truppware.module.Module;
 import trupp.ware.truppware.module.settings.BooleanSetting;
+import trupp.ware.truppware.module.settings.ModeSetting;
 import trupp.ware.truppware.module.settings.NumberSetting;
+import trupp.ware.util.Render3DUtil;
 import trupp.ware.util.TimerUtil;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Queue;
 import java.util.Random;
+import java.util.concurrent.ConcurrentLinkedQueue;
 
 public class FakeLag extends Module {
     private final Minecraft mc = Minecraft.getInstance();
     private final TimerUtil burstTimer = new TimerUtil();
     private final TimerUtil recoilTimer = new TimerUtil();
     private final Random random = new Random();
-    private boolean wasNearPlayer = false;
+    /** Written on the main thread, read on the NETWORK thread by the incoming hold -> volatile. */
+    private volatile boolean wasNearPlayer = false;
     private long currentDelay = 400;
 
     public static final List<Packet<?>> sharedQueue = new ArrayList<>();
     public static boolean sending = false;
 
+    /** A held clientbound packet plus the time it arrived, so it can be released once it has aged
+     *  past the current lag window. */
+    private record HeldIncoming(Packet<?> packet, long time) {}
+
+    /** Incoming packets held by Dynamic mode. Filled on the NETWORK thread, drained on the MAIN
+     *  thread (packet handlers must run there), so it has to be a concurrent queue. */
+    private static final Queue<HeldIncoming> incomingQueue = new ConcurrentLinkedQueue<>();
+    /** Set when something wants the incoming buffer released; the next tick does the actual replay. */
+    private static volatile boolean releaseIncomingNow = false;
+    /** True while replaying, so a replayed packet can't be re-held. */
+    private static boolean replaying = false;
+    /** Hard cap so a stall can never balloon the buffer. */
+    private static final int MAX_INCOMING_HELD = 512;
+
+    /** Last position the SERVER actually knows about — i.e. the position in the most recent move
+     *  packet that was really transmitted (not one still sitting in the buffer). Rendered as a box. */
+    public static Vec3 serverPos = null;
+
+    // Normal  = buffer OUTGOING only (the server sees you in the past).
+    // Dynamic = buffer both directions: outgoing AND the incoming entity-movement packets, so enemies
+    //           are held in the past too and both sides un-lag together on each flush.
+    public ModeSetting mode          = new ModeSetting("Mode", List.of("Normal", "Dynamic"));
     public NumberSetting range       = new NumberSetting("Range",        1,   10,   5,    0.5);
     public NumberSetting minDelay    = new NumberSetting("MinDelay",     50,  2000, 200,  10);
     public NumberSetting maxDelay    = new NumberSetting("MaxDelay",     50,  2000, 600,  10);
     public BooleanSetting flushOnHit = new BooleanSetting("FlushOnHit", true);
+    // Draw a box where the server currently thinks you are (updates each time packets are flushed).
+    public BooleanSetting showServerPos = new BooleanSetting("ShowServerPos", true);
 
     public FakeLag() {
         super("FakeLag", Category.COMBAT, "Buffers outgoing packets to simulate lag", GLFW.GLFW_KEY_UNKNOWN);
-        addSettings(range, minDelay, maxDelay, flushOnHit);
+        addSettings(mode, range, minDelay, maxDelay, flushOnHit, showServerPos);
         currentDelay = pickDelay();
+    }
+
+    private boolean isDynamic() {
+        return mode.getCurrentMode().equals("Dynamic");
+    }
+
+    /**
+     * Whether an incoming packet may be held. This is an explicit ALLOW-list of other-entity movement
+     * packets and nothing else — everything not listed here (keep-alive, chunks, health, inventory,
+     * disconnect, our own position, ...) always passes straight through, so holding can never time us
+     * out or desync the world. Our own entity is excluded: self-movement is authoritative.
+     */
+    private boolean holdableIncoming(Packet<?> p) {
+        if (mc.player == null || mc.level == null) return false;
+        int self = mc.player.getId();
+        if (p instanceof ClientboundMoveEntityPacket move) {
+            return move.getEntity(mc.level) != mc.player;
+        }
+        if (p instanceof ClientboundRotateHeadPacket head) {
+            return head.getEntity(mc.level) != mc.player;
+        }
+        if (p instanceof ClientboundTeleportEntityPacket tp)        return tp.id() != self;
+        if (p instanceof ClientboundEntityPositionSyncPacket sync)  return sync.id() != self;
+        if (p instanceof ClientboundSetEntityMotionPacket motion)   return motion.getId() != self;
+        return false;
+    }
+
+    /** Replay a held clientbound packet. MAIN THREAD ONLY — vanilla handlers assert on that. */
+    @SuppressWarnings("unchecked")
+    private void replay(Packet<?> packet) {
+        ClientGamePacketListener listener = mc.player.connection;
+        try {
+            ((Packet<ClientGamePacketListener>) packet).handle(listener);
+        } catch (Exception ignored) {
+            // A stale packet referencing a now-removed entity can throw; dropping it is correct.
+        }
+    }
+
+    /**
+     * Release incoming packets that have aged past the lag window (or everything, if a flush was
+     * signalled). Called from the tick, so we're on the main thread.
+     */
+    private void releaseIncomingDue() {
+        if (incomingQueue.isEmpty()) return;
+        if (mc.player == null || mc.player.connection == null) { dropIncoming(); return; }
+
+        boolean all = releaseIncomingNow;
+        releaseIncomingNow = false;
+        long now = System.currentTimeMillis();
+
+        replaying = true;
+        HeldIncoming head;
+        while ((head = incomingQueue.peek()) != null) {
+            if (!all && now - head.time() < currentDelay) break;   // still inside the lag window
+            incomingQueue.poll();
+            replay(head.packet());
+        }
+        replaying = false;
+    }
+
+    /** Replay everything we're holding right now (used when switching off cleanly). */
+    private void releaseAllIncoming() {
+        releaseIncomingNow = true;
+        releaseIncomingDue();
+    }
+
+    /** Throw the incoming buffer away WITHOUT replaying — for teardown/world changes, where the held
+     *  packets refer to a world that no longer exists. */
+    private static void dropIncoming() {
+        incomingQueue.clear();
+        releaseIncomingNow = false;
+    }
+
+    /** Record the position the server will know about from a move packet that's actually beingwad sent. */
+    private static void notePos(Packet<?> packet) {
+        if (packet instanceof ServerboundMovePlayerPacket move
+                && (move instanceof ServerboundMovePlayerPacket.Pos
+                    || move instanceof ServerboundMovePlayerPacket.PosRot)) {
+            serverPos = new Vec3(move.getX(0), move.getY(0), move.getZ(0));
+        }
     }
 
     private long pickDelay() {
@@ -55,6 +165,13 @@ public class FakeLag extends Module {
                 hardReset();
                 return;
             }
+
+            // Drain aged incoming packets FIRST, and before any early-return below, so the buffer
+            // always keeps draining even once we're out of rangwdae / not buffering any more. This is
+            // deliberately NOT gated on Dynamic: switching Dynamic -> Normal mid-fight must still let
+            // whatever is already held drain, or those entities would freeze. It no-ops instantly when
+            // the buffer is empty, which in Normal mode it always is.
+            releaseIncomingDue();
 
             boolean nearPlayer = isNearPlayer();
             if (nearPlayer && !wasNearPlayer) {
@@ -93,6 +210,7 @@ public class FakeLag extends Module {
                 // -> disconnect). Drop the queue WITHOUT sending and stop buffering.
                 if (packet instanceof ClientboundStartConfigurationPacket) {
                     sharedQueue.clear();
+                    dropIncoming();   // the world is going away; replaying stale entity moves is garbage
                     sending = false;
                     wasNearPlayer = false;
                     currentDelay = pickDelay();
@@ -127,21 +245,46 @@ public class FakeLag extends Module {
                     recoilTimer.reset();
                     return;
                 }
+
+                // --- Dynamic mode: hold other players' movement in the past too. ---
+                // Runs LAST, so every safety case above still passes through untouched. This is on the
+                // NETWORK thread: we only enqueue here and never call a handler — the replay happens on
+                // the main thread in releaseIncomingDue().
+                if (isDynamic() && !replaying && wasNearPlayer && holdableIncoming(packet)) {
+                    if (incomingQueue.size() >= MAX_INCOMING_HELD) return;   // over cap -> let it through
+                    incomingQueue.add(new HeldIncoming(packet, System.currentTimeMillis()));
+                    e.canceled = true;
+                    return;
+                }
             }
 
             if (eventPacket.getPacketDih() == PacketDih.OUTGOING) {
                 if (sending) return;
                 if (e.canceled) return;
-                if (!wasNearPlayer) return;
-                if (!recoilTimer.hasElapsed(150L)) return;
-                sharedQueue.add(packet);
+                // Not buffering this packet -> it goes to the server live, so the server learns this pos.
+                if (!wasNearPlayer) { notePos(packet); return; }
+                if (!recoilTimer.hasElapsed(150L)) { notePos(packet); return; }
+                sharedQueue.add(packet);   // buffered -> the server does NOT know this position yet
                 e.canceled = true;
             }
+        }
+
+        if (e instanceof EventWorldRender event) {
+            if (!showServerPos.isEnabled() || mc.player == null) return;
+            Vec3 sp = serverPos != null ? serverPos : mc.player.position();
+            double w = mc.player.getBbWidth() / 2.0;
+            double h = mc.player.getBbHeight();
+            AABB box = new AABB(sp.x - w, sp.y, sp.z - w, sp.x + w, sp.y + h, sp.z + w);
+            // Red box = where the server currently thinks you are (lags behind you while buffering).
+            Render3DUtil.drawBox(event, box, 0xFFFF3030, 1.6f);
         }
     }
 
     private void hardReset() {
         flushQueue();
+        // Teleport / respawn / death / disconnect: the held entity moves describe a world state that
+        // no longer applies, so bin them rather than replaying them into the new one.
+        dropIncoming();
         wasNearPlayer = false;
         currentDelay = pickDelay();
         burstTimer.reset();
@@ -149,6 +292,12 @@ public class FakeLag extends Module {
     }
 
     public static void flushQueue() {
+        // Whatever un-lags the outgoing side should un-lag the incoming side with it. We only raise the
+        // flag here — flushQueue can be called from the network thread, and the replay must happen on
+        // the main thread, so the next tick performs it. Guarded on a non-empty buffer so that in
+        // Normal mode (which never holds anything incoming) this touches no shared state at all.
+        if (!incomingQueue.isEmpty()) releaseIncomingNow = true;
+
         Minecraft mc = Minecraft.getInstance();
         if (mc.player == null || mc.player.connection == null) {
             sharedQueue.clear();
@@ -161,6 +310,7 @@ public class FakeLag extends Module {
         sharedQueue.clear();
         for (Packet<?> packet : toSend) {
             mc.player.connection.getConnection().send(packet);
+            notePos(packet);   // server now knows this position (ends at the last move packet sent)
         }
         sending = false;
     }
@@ -177,6 +327,10 @@ public class FakeLag extends Module {
 
     @Override
     public void OnDisable() {
+        // Toggling off happens on the main thread, so replay what we're holding instead of dropping it
+        // — a dropped relative-move packet would leave that entity visibly offset until the server
+        // next sends an absolute position for it.
+        releaseAllIncoming();
         hardReset();
     }
 }

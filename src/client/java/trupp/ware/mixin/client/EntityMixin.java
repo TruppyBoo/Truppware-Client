@@ -13,6 +13,7 @@ import trupp.ware.event.events.EventTick;
 import trupp.ware.event.events.Timing;
 import trupp.ware.truppware.module.COMBAT.Aura;
 import trupp.ware.truppware.module.player.Scaffold;
+import trupp.ware.truppware.module.render.Freecam;
 import trupp.ware.util.RotationUtil;
 
 @Mixin(Entity.class)
@@ -29,6 +30,20 @@ public class EntityMixin {
 
 
 
+
+    /**
+     * While Freecam is on, the mouse steers the CAMERA and the player's own head does not move at all.
+     * Cancelling here rather than letting the player turn and copying its rotation is deliberate: the
+     * server would otherwise watch you spin on the spot for as long as you were scouting, which is
+     * both a tell and pointless — the whole appeal of a camera freecam is that your body does nothing.
+     */
+    @Inject(method = "turn", at = @At("HEAD"), cancellable = true)
+    private void truppware$freecamTurn(double yawDelta, double pitchDelta, CallbackInfo ci) {
+        if (!Freecam.active) return;
+        if (!((Entity) (Object) this instanceof LocalPlayer)) return;
+        Freecam.applyLook(yawDelta, pitchDelta);
+        ci.cancel();
+    }
 
     @Inject(method = "moveRelative", at = @At("HEAD"))
     private void onMoveRelativeHead(float speed, Vec3 input, CallbackInfo ci) {

@@ -105,7 +105,10 @@ TruppWareClient implements ClientModInitializer {
 
 		// After modules have had their chance to claim the silent rotation this frame, advance the
 		// release smooth-out (handles disabling / target-out-of-range easing back to real yaw).
-		if (e instanceof trupp.ware.event.events.EventRender && time == Timing.PRE) {
+		// Driven off EventFrame, not EventRender: the render event lives inside the HUD render, which
+		// vanilla skips entirely on F1, so the smooth-out used to stall with the rotation stuck
+		// wherever it was and 'active' never releasing.
+		if (e instanceof trupp.ware.event.events.EventFrame && time == Timing.PRE) {
 			RotationUtil.update();
 		}
 	}

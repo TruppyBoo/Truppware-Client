@@ -25,6 +25,17 @@ public class ModeSetting extends Setting{
         currentMode = modes.get(index);
     }
 
+    /**
+     * Select a mode by name. Keeps {@code index} in step with it, which matters because that is what
+     * the config writes out — setting currentMode alone would save the wrong mode back.
+     */
+    public void setMode(String mode) {
+        int i = modes.indexOf(mode);
+        if (i < 0) return;
+        index = i;
+        currentMode = modes.get(i);
+    }
+
     public String getCurrentMode() {
         return currentMode;
     }

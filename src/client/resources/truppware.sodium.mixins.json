@@ -1,0 +1,11 @@
+{
+	"required": false,
+	"package": "trupp.ware.mixin.sodium",
+	"compatibilityLevel": "JAVA_21",
+	"client": [
+		"SodiumXRayMixin"
+	],
+	"injectors": {
+		"defaultRequire": 0
+	}
+}

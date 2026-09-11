@@ -36,6 +36,17 @@ public class RotationUtil {
     /** A module called {@link #set} this frame (i.e. it is actively aiming). */
     private static boolean claimed;
 
+    /**
+     * The rotation the last crosshair pick ran with — i.e. the exact rotation that produced the
+     * current {@code mc.hitResult}.
+     *
+     * <p>Worth having because pick() runs EARLIER in a frame than the render event modules aim on,
+     * so hitResult is always a frame behind serverYaw. Anything that acts on hitResult and also
+     * cares what the server will measure (block placement, above all) has to send THIS rotation,
+     * not the newer one, or the packet describes a click along a ray that was never transmitted.</p>
+     */
+    public static float pickYaw, pickPitch;
+
     public static float getServerYaw(){
         return serverYaw;
     }
@@ -50,6 +61,40 @@ public class RotationUtil {
 
     public static void setServerPitch(float yaw){
         serverPitch = yaw;
+    }
+
+    /**
+     * The yaw an outgoing movement packet should carry. This is the ONE place the sent yaw is
+     * decided, so it is also the one place responsible for keeping that stream continuous.
+     *
+     * <p>A real client's yaw accumulates and is never wrapped — which is the whole basis of Grim's
+     * AimModulo360: a single delta above 320 degrees can only come from a client doing {@code % 360}.
+     * After a silent-aim session our accumulated yaw can name the same direction as the player's own
+     * a full turn apart in value, so simply switching the packet back to {@code getYRot()} on release
+     * emits exactly that ~360 delta while nothing has actually turned. Carrying the offset forward
+     * instead keeps every consecutive pair small. The server only ever reads direction, so an offset
+     * of whole turns is invisible to it — and to the move-fix, whose sin/cos are unchanged by it.</p>
+     *
+     * <p>Safe to call more than once per tick: after the first call the wrapped error is zero, so
+     * repeat calls return the same value.</p>
+     */
+    public static float sendYaw(float realYaw) {
+        if (active) return serverYaw;
+        serverYaw += wrapDegrees(realYaw - serverYaw);
+        return serverYaw;
+    }
+
+    /**
+     * The pitch an outgoing packet should carry. Pitch is clamped to +-90 and never wraps, so unlike
+     * {@link #sendYaw} there is no representation to preserve — this exists so that every packet
+     * carrying a rotation reads it from the SAME place. Grim's BadPacketsJ compares the use-item
+     * packet's rotation against the tick rotation with an exact !=, so two call sites reading two
+     * different sources is a flag even when both are "correct".
+     */
+    public static float sendPitch(float realPitch) {
+        if (active) return serverPitch;
+        serverPitch = realPitch;
+        return serverPitch;
     }
 
     /** Called by a module each frame it wants to silently aim. */
@@ -77,7 +122,9 @@ public class RotationUtil {
             return;
         }
         if (!active) {            // idle — track the real rotation
-            serverYaw   = p.getYRot();
+            // Stepping the wrapped error rather than assigning keeps the accumulated representation
+            // intact (see sendYaw); the direction tracked is identical either way.
+            serverYaw  += wrapDegrees(p.getYRot() - serverYaw);
             serverPitch = p.getXRot();
             renderHeadYaw = p.yHeadRot;
             renderBodyYaw = p.yBodyRot;
@@ -102,14 +149,22 @@ public class RotationUtil {
                 && near(renderHeadYaw, headTarget) && near(renderBodyYaw, bodyTarget)
                 && Math.abs(renderPitch - realPitch) < 0.75f;
         if (done) {
-            serverYaw = realYaw; serverPitch = realPitch;
+            // Land on the real rotation by stepping the wrapped error rather than assigning it, so
+            // the last packet we send before handing control back is continuous with the ones before.
+            serverYaw += wrapDegrees(realYaw - serverYaw);
+            serverPitch = realPitch;
             active = false;
         }
     }
 
     private static float approach(float cur, float target, float frac) {
         float d = wrapDegrees(target - cur);
-        if (Math.abs(d) < 0.4f) return target;
+        // cur + d, never target. A yaw accumulates without wrapping (vanilla's does), so cur and
+        // target can name the same direction a full turn apart in value; assigning one to the other
+        // puts a ~360 delta on the wire, which is all Grim's AimModulo360 looks for. Stepping the
+        // wrapped error lands on the same direction continuously. Identical for pitch, which is
+        // clamped to +-90 and so can never be a turn apart in the first place.
+        if (Math.abs(d) < 0.4f) return cur + d;
         return cur + d * frac;
     }
 

@@ -7,6 +7,7 @@ import net.minecraft.world.phys.EntityHitResult;
 import net.minecraft.world.phys.HitResult;
 import trupp.ware.event.Event;
 import trupp.ware.event.events.EventTick;
+import trupp.ware.event.events.EventUpdate;
 import trupp.ware.event.events.Timing;
 import trupp.ware.interfaces.IKeyMappingExt;
 import trupp.ware.truppware.module.Category;
@@ -42,7 +43,7 @@ public class BlockHit extends Module {
 
     @Override
     public void onEvent(Event event, Timing time) {
-        if (!(event instanceof EventTick)) return;
+        if (!(event instanceof EventUpdate)) return;
         if(time == Timing.POST) return;
         if (mc.player == null || mc.level == null) return;
 

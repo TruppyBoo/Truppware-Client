@@ -23,6 +23,11 @@ public class Modules extends Screen {
     private float alpha = 0f;
     private final float fadeSpeed = 0.06f;
 
+    // Hover-to-show-description state
+    private int hoveredIndex = -1;
+    private long hoverStartMs = 0L;
+    private static final long HOVER_DELAY_MS = 400;
+
     public Modules(Category category) {
         super(Component.literal("Modules"));
         this.category = category;
@@ -47,10 +52,17 @@ public class Modules extends Screen {
         int currentY = startY;
         var modules = Manager.trupp.getModuleByCat(category);
 
+        int frameHovered = -1;   // which module box the mouse is over this frame
+
         for (int i = 0; i < modules.size(); i++) {
             Module module = modules.get(i);
             boolean selected = (i == selectedIndex);
             boolean enabled = module.toggled;
+
+            if (mouseX >= startX && mouseX <= startX + boxWidth
+                    && mouseY >= currentY && mouseY <= currentY + boxHeight) {
+                frameHovered = i;
+            }
 
             // Background
             int bgColor = ((int)(alpha * 200) << 24) | (selected ? 0x2A3450 : 0x181A20);
@@ -89,6 +101,27 @@ public class Modules extends Screen {
         // Help text at bottom
         int helpColor = ((int)(alpha * 120) << 24) | 0x888888;
         guiGraphics.drawString(mc.font, "ENTER toggle  •  → settings  •  ESC back", startX, currentY + 8, helpColor, false);
+
+        // Hover description: once the cursor has rested on a module for HOVER_DELAY_MS, show its
+        // description as a tooltip by the cursor. Reset the timer whenever the hovered module changes.
+        long now = System.currentTimeMillis();
+        if (frameHovered != hoveredIndex) {
+            hoveredIndex = frameHovered;
+            hoverStartMs = now;
+        }
+        if (hoveredIndex >= 0 && hoveredIndex < modules.size()
+                && now - hoverStartMs >= HOVER_DELAY_MS) {
+            String desc = modules.get(hoveredIndex).description;
+            if (desc != null && !desc.isEmpty()) {
+                int w = mc.font.width(desc);
+                int tx = mouseX + 10, ty = mouseY - 2;
+                if (tx + w + 4 > this.width) tx = Math.max(2, this.width - w - 4);
+                if (ty < 2) ty = 2;
+                guiGraphics.fill(tx - 3, ty - 3, tx + w + 3, ty + 11, 0xF00E0E14);
+                guiGraphics.fill(tx - 3, ty - 3, tx + w + 3, ty - 2, 0xFF4D7CFF);
+                guiGraphics.drawString(mc.font, desc, tx, ty, 0xFFFFFFFF, false);
+            }
+        }
     }
 
     @Override

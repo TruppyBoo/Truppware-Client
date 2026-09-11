@@ -30,6 +30,10 @@
 		{
 			"config": "truppware.client.mixins.json",
 			"environment": "client"
+		},
+		{
+			"config": "truppware.sodium.mixins.json",
+			"environment": "client"
 		}
 	],
 	"depends": {

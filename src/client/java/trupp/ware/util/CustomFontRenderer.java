@@ -124,8 +124,14 @@ public class CustomFontRenderer {
                 }
             }
 
-            DynamicTexture tex = new DynamicTexture(() -> "truppware-font", img);
-            atlasId = Identifier.fromNamespaceAndPath("truppware", "font/zaken_" + (int) rasterSize);
+            // The id has to be derived from the FILE, not just the size — it used to be a fixed name
+            // plus the raster size, so loading a second font at the same size silently overwrote the
+            // first one's texture and every weight rendered identically.
+            String key = resourcePath.toLowerCase()
+                    .replaceAll("^.*/", "")            // basename
+                    .replaceAll("[^a-z0-9_.-]", "_");
+            DynamicTexture tex = new DynamicTexture(() -> "truppware-font-" + key, img);
+            atlasId = Identifier.fromNamespaceAndPath("truppware", "font/" + key + "_" + (int) rasterSize);
             Minecraft.getInstance().getTextureManager().register(atlasId, tex);
 
             initialized = true;

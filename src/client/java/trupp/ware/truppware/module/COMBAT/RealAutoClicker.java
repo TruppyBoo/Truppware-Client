@@ -12,6 +12,7 @@ import trupp.ware.event.events.*;
 import trupp.ware.interfaces.IKeyMappingExt;
 import trupp.ware.truppware.module.Category;
 import trupp.ware.truppware.module.Module;
+import trupp.ware.truppware.module.settings.BooleanSetting;
 import trupp.ware.truppware.module.settings.NumberSetting;
 
 import java.util.concurrent.ThreadLocalRandom;
@@ -26,10 +27,12 @@ public class RealAutoClicker extends Module {
 
     public NumberSetting minCPS = new NumberSetting("Min CPS", 1, 20, 8, 1);
     public NumberSetting maxCPS = new NumberSetting("Max CPS", 1, 20, 12, 1);
+    // Always ON = click even when you're NOT physically holding left-click. OFF = only while held (default).
+    public BooleanSetting always = new BooleanSetting("Always", false);
 
     public RealAutoClicker() {
         super("AutoClicker", Category.COMBAT, "Clicks while holding left click", -1);
-        this.addSettings(minCPS, maxCPS);
+        this.addSettings(minCPS, maxCPS, always);
     }
     private long generateHumanDelay() {
 
@@ -62,7 +65,8 @@ public class RealAutoClicker extends Module {
             if (mc.player == null || mc.level == null || mc.gameMode == null) return;
 
 
-            if (!mc.mouseHandler.isLeftPressed()) return;
+            // With Always on, don't require the mouse button to be physically held.
+            if (!always.isEnabled() && !mc.mouseHandler.isLeftPressed()) return;
 
             TruppWareClient.trupp.logger.info(String.valueOf(mc.player.swingTime));
 

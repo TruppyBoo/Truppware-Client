@@ -74,7 +74,11 @@ public class ClientPlayerEntityMixin extends AbstractClientPlayer {
         // position desynced -> Grim "Simulation" flag the moment you held right-click. Gate on the
         // central 'active' flag, which stays true through the smooth-out, so disabling a module eases
         // the sent yaw back to real instead of snapping.
-        return RotationUtil.active ? RotationUtil.serverYaw : instance.getYRot();
+        // Routed through sendYaw so the idle case returns the real rotation in the SAME continuous
+        // representation the silent stream was using. Switching straight back to getYRot() here could
+        // put a lone ~360 delta on the wire (same direction, one turn apart in value) and trip
+        // Grim's AimModulo360 without the player having turned at all.
+        return RotationUtil.sendYaw(instance.getYRot());
     }
 
     @Redirect(
@@ -83,6 +87,8 @@ public class ClientPlayerEntityMixin extends AbstractClientPlayer {
     )
     private float modifyPitch(LocalPlayer instance) {
         // See modifyYaw: silent pitch always while active, even right-clicking, to avoid the desync.
-        return RotationUtil.active ? RotationUtil.serverPitch : instance.getXRot();
+        // Routed through sendPitch so this and the use-item packet read the same value — see the
+        // BadPacketsJ note there.
+        return RotationUtil.sendPitch(instance.getXRot());
     }
 }

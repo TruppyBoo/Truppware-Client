@@ -50,6 +50,9 @@ public class Aura extends Module {
     private boolean critHit      = false;
     private long    critClickAt  = 0;
     private long    critResumeAt = 0;
+    private boolean sprintReleased = false;   // we cut forward input to drop sprint for a crit
+    /** One click-timer bypass per time off the ground, so a descent fires a crit and not a burst. */
+    private boolean critArmed = true;
 
     private long nextOffsetChange = 0;
     private float currentSpeedMult = 1.0f;
@@ -104,13 +107,21 @@ public class Aura extends Module {
     public NumberSetting preRange = new NumberSetting("PreRange", 0,   3,   1.0, 0.1);
     public NumberSetting minCPS   = new NumberSetting("MinCPS",   1,   20,  8,   1);
     public NumberSetting maxCPS   = new NumberSetting("MaxCPS",   1,   20,  14,  1);
+    /**
+     * How hard the Human aim snaps. HIGHER IS FASTER — 1.0 is a near-instant flick, low values are a
+     * slow, lazy drag. If it feels too quick at the top of the slider, come DOWN, not up.
+     */
     public NumberSetting strength = new NumberSetting("Strength", 0.1, 1.0, 0.15, 0.01);
+    /** Human = flicks, tremor and reaction delay. Instant = on target the same frame, every frame. */
+    public ModeSetting rotMode = new ModeSetting("RotMode", List.of("Human", "Instant"));
+    /** Shed sprint on the way up so jump hits actually crit. Costs a little forward momentum. */
+    public BooleanSetting crits = new BooleanSetting("Crits", true);
     public NumberSetting blockMin = new NumberSetting("BlockMin", 1,   20,  8,   1);
     public NumberSetting blockMax = new NumberSetting("BlockMax", 1,   20,  12,  1);
     public BooleanSetting blockHit = new BooleanSetting("BlockHit", true);
     // Normal / Watchdog = sword block-hit (Hypixel only — these FLAG Grim, by design).
     // Shield = Grim-safe: hold an offhand shield and attack with the mainhand while it's up.
-    public ModeSetting blockMode = new ModeSetting("BlockMode", List.of("Shield", "Watchdog", "Normal"));
+    public ModeSetting blockMode = new ModeSetting("BlockMode", List.of("Shield", "Watchdog", "Normal", "Spam"));
     public BooleanSetting moveFix  = new BooleanSetting("MoveFix",  true);
     public BooleanSetting mode1_21 = new BooleanSetting("1.21Mode", false);
     public BooleanSetting antiBot  = new BooleanSetting("AntiBot", false);
@@ -128,10 +139,15 @@ public class Aura extends Module {
     // clear line of sight (legit — won't hit through walls or when the aim isn't on them yet). OFF =
     // attack on range alone (aggressive; ignores aim/line-of-sight).
     public BooleanSetting raycast = new BooleanSetting("Raycast", true);
+    // Smarter target picking (ported from the 1.8 aura). Sort = how to choose among several in-range
+    // players: nearest, lowest health, least hurt-time (most attackable), or closest to your crosshair.
+    public ModeSetting sort = new ModeSetting("Sort", List.of("Distance", "Health", "HurtTime", "FOV"));
+    // FOV cone: only lock players within this many degrees of where you're really looking. 360 = off.
+    public NumberSetting fov = new NumberSetting("FOV", 30, 360, 360, 5);
 
     public Aura() {
         super("Aura", Category.COMBAT, "Attacks nearest target", 0);
-        addSettings(range, preRange, minCPS, maxCPS, strength, hitChance, maxPitch, pitchSpeed, raycast, blockHit, blockMode, blockMin, blockMax, moveFix, mode1_21, team, antiBot);
+        addSettings(range, preRange, minCPS, maxCPS, rotMode, strength, crits, hitChance, maxPitch, pitchSpeed, raycast, sort, fov, blockHit, blockMode, blockMin, blockMax, moveFix, mode1_21, team, antiBot);
     }
 
     /**
@@ -167,7 +183,8 @@ public class Aura extends Module {
                 .filter(p -> !antiBot.enabled || !isBot(p))
                 .filter(p -> !team.enabled || !isTeammate(player, p))
                 .filter(p -> boxDist(eyePos, p) <= acquireRange)
-                .sorted(Comparator.comparingDouble(p -> boxDist(eyePos, p)))
+                .filter(p -> fov.getNum() >= 360 || angleToTarget(eyePos, p) <= fov.getNum())
+                .sorted(targetComparator(eyePos))
                 .toList();
 
         Player target = players.isEmpty() ? null : players.get(0);
@@ -175,6 +192,32 @@ public class Aura extends Module {
         currentTarget = target;
         currentTargetInRange = inAttackRange(target);
         return target;
+    }
+
+    /** Orders candidate targets by the chosen Sort mode, with distance as the tiebreaker (so equal
+     *  health/hurt-time still prefers the closer player). */
+    private Comparator<AbstractClientPlayer> targetComparator(Vec3 eye) {
+        Comparator<AbstractClientPlayer> c;
+        switch (sort.getCurrentMode()) {
+            case "Health":   c = Comparator.comparingDouble(p -> p.getHealth());        break; // lowest HP first
+            case "HurtTime": c = Comparator.comparingInt(p -> p.hurtTime);              break; // least invuln first
+            case "FOV":      c = Comparator.comparingDouble(p -> angleToTarget(eye, p)); break; // nearest crosshair
+            default:         c = Comparator.comparingDouble(p -> boxDist(eye, p));       break; // Distance
+        }
+        return c.thenComparingDouble(p -> boxDist(eye, p));
+    }
+
+    /** Angle (degrees) between where we're REALLY looking (the crosshair) and the direction to the
+     *  target's centre. Used for the FOV cone and the FOV sort. */
+    private double angleToTarget(Vec3 eye, Player p) {
+        Vec3 to = p.getBoundingBox().getCenter().subtract(eye);
+        if (to.lengthSqr() < 1.0e-6) return 0.0;
+        to = to.normalize();
+        double yawR   = Math.toRadians(mc.player.getYRot());
+        double pitchR = Math.toRadians(mc.player.getXRot());
+        Vec3 look = new Vec3(-Math.sin(yawR) * Math.cos(pitchR), -Math.sin(pitchR), Math.cos(yawR) * Math.cos(pitchR));
+        double dot = Math.max(-1.0, Math.min(1.0, to.dot(look)));
+        return Math.toDegrees(Math.acos(dot));
     }
 
     /**
@@ -213,11 +256,13 @@ public class Aura extends Module {
         if (mc.player == null || mc.level == null || target == null) return false;
 
         Vec3 eye = mc.player.getEyePosition(1.0f);
-        double reach = range.getNum() + 0.5;
+        double reach = range.getNum();   // ray length = the range: nothing beyond it can be a hit
 
         // Use the EXACT silent-aim direction we send to the server.
-        double yawR   = Math.toRadians(yaw);
-        double pitchR = Math.toRadians(pitch);
+        // Build the ray from the rotation the SERVER has — not our internal aim — so this measures
+        // exactly what the server will measure.
+        double yawR   = Math.toRadians(RotationUtil.serverYaw);
+        double pitchR = Math.toRadians(RotationUtil.serverPitch);
         double lx = -Math.sin(yawR) * Math.cos(pitchR);
         double ly = -Math.sin(pitchR);
         double lz =  Math.cos(yawR) * Math.cos(pitchR);
@@ -234,6 +279,12 @@ public class Aura extends Module {
 
         Optional<Vec3> hit = box.clip(eye, end);
         if (hit.isEmpty()) return false;
+
+        // EXACT reach: the distance from the eye to where the server's rotation actually enters the
+        // hitbox. This is the number the server measures, so it's the number we gate on. Closest-
+        // point-of-box distance (inAttackRange) is smaller than this whenever the aim isn't dead-
+        // centre — that gap is what let "in range" and "actually reachable" disagree.
+        if (hit.get().distanceTo(eye) > range.getNum()) return false;
 
         // Don't see them through walls. dwad f
         Vec3 hitPos = hit.get();
@@ -330,6 +381,26 @@ public class Aura extends Module {
         float err      = (float) Math.sqrt(errYaw * errYaw + errPitch * errPitch);
 
         float baseYaw, basePitch;
+
+        // INSTANT: land on the target this frame and stop. No flick planning, no tremor, no reaction
+        // delay — the aim is simply already there, so a hit can never be lost to a rotation that had
+        // not arrived yet. Obviously the least human option there is; it is here for when landing
+        // every hit matters more than looking like a person.
+        //
+        // Still stepped rather than assigned, and still GCD-snapped: this.yaw accumulates the way a
+        // real client's does, so writing a wrapped angle onto it would leap ~360 on the wire, and an
+        // off-grid value is its own giveaway regardless of how fast the turn was.
+        if (rotMode.getCurrentMode().equals("Instant")) {
+            moving = false;
+            reacting = false;
+            float ny = this.yaw + errYaw;
+            float np = clamp(this.pitch + errPitch, -90f, 90f);
+            ny -= ny % GRIM_GCD;
+            np -= np % GRIM_GCD;
+            this.yaw = ny;
+            this.pitch = np;
+            return;
+        }
 
         // Below TRACK we follow continuously (closed-loop, always moving); a bigger gap is a quick
         // flick. Only a GENUINELY large gap (fresh target / big reposition) gets an occasional, short
@@ -441,7 +512,7 @@ public class Aura extends Module {
         moveEndYaw     = this.yaw   + errYaw   * cover;
         moveEndPitch   = this.pitch + errPitch * cover;
 
-        float strengthMul = 1.25f - 0.85f * (float) strength.getNum();   // higher Strength -> shorter
+        float strengthMul = 1.9f - 1.5f * (float) strength.getNum();   // higher Strength -> shorter
         // Logarithmic growth: big angles cost only a bit more time than small ones (a 180 ~ 230ms at
         // default Strength, a 45 ~ 160ms), so turn-arounds are fast yet still ease in/out smoothly.
         float dur = (55f + 55f * (float) Math.log1p(err / 12.0)) * Math.max(0.30f, strengthMul);
@@ -547,6 +618,7 @@ public class Aura extends Module {
      * cooldown-gated, so it's only called when we can actually hit — no extra arm-resetting clicks.
      */
     private boolean clickAttack(Player target, boolean aimed) {
+        if (!claimAttackTick()) return false;
         boolean hit = aimed && rollHitChance();
         if (hit && mc.gameMode != null) mc.gameMode.attack(mc.player, target);
         mc.player.swing(InteractionHand.MAIN_HAND);
@@ -555,11 +627,44 @@ public class Aura extends Module {
         return hit;
     }
 
+    /** The tick our last click went out on. -1 = none yet this session. */
+    private int lastAttackTick = -1;
+
+    /**
+     * Claim this tick for a click, at most once per tick.
+     *
+     * <p>The attack logic runs on the RENDER FRAME, not the tick — that is what keeps the aim and the
+     * decision to swing in step. But the CPS timer is wall-clock, so at a high frame rate two clicks
+     * could fall inside a single tick, and vanilla can never do that: {@code startAttack} runs once
+     * per tick, so a real client emits exactly one attack-and-swing pair per tick and never two.</p>
+     *
+     * <p>Two pairs in one tick is what produced the NoSwing hits. The checks that pair an attack with
+     * its swing are tick-scoped, so the second attack of a tick has no swing of its own left to match
+     * against — and whether the timer lands two clicks in one tick depends on frame rate and phase,
+     * which is exactly why it only happened sometimes. Refusing the second one restores vanilla's
+     * invariant; the click is not lost, it simply goes out on the next tick, and at 20 CPS that is
+     * the cadence anyway.</p>
+     */
+    private boolean claimAttackTick() {
+        if (mc.player == null) return false;
+        if (mc.player.tickCount == lastAttackTick) return false;
+        lastAttackTick = mc.player.tickCount;
+        return true;
+    }
+
     private void resetCrit() {
         if (mc.player != null)
             ((IKeyMappingExt) mc.options.keyUp).truppware$setPressed(true);
         inCrit  = false;
         critHit = false;
+    }
+
+    /** Re-press the forward key if we released it to drop sprint for a crit, so movement resumes. */
+    private void restoreForward() {
+        if (sprintReleased) {
+            if (mc.player != null) ((IKeyMappingExt) mc.options.keyUp).truppware$setPressed(true);
+            sprintReleased = false;
+        }
     }
 
     private long getBlockDelay() {
@@ -570,10 +675,12 @@ public class Aura extends Module {
     }
 
     private void stopBlocking() {
+        nextBlockTime = 0L;   // next Spam cycle taps immediately instead of waiting out a stale gap
         if (!blocking) return;
         KeyMapping useKey = mc.options.keyUse;
         if (useKey instanceof IKeyMappingExt ext) ext.truppware$setPressed(false);
         blocking = false;
+        watchdogBlocking = false;   // NoSlow reads this to know the sword block is up
     }
 
 
@@ -625,19 +732,43 @@ public class Aura extends Module {
     }
 
 
+    /**
+     * Watchdog block: simply hold the use key down, every tick, unconditionally. Re-pressing each tick
+     * (rather than only on the rising edge) is deliberate — it means anything else that releases the
+     * key mid-fight, or a dropped input tick, gets corrected immediately instead of leaving us
+     * unblocked. The caller has already checked we hold a sword and BlockHit is on.
+     */
     private void handleWatchdogBlockHit(Player target) {
-        if (mc.player == null){ return;}
-        KeyMapping useKey = mc.options.keyUse;
-
-
+        if (mc.player == null) return;
+        if (mc.options.keyUse instanceof IKeyMappingExt ext) ext.truppware$setPressed(true);
         blocking = true;
+    }
 
-        if(blocking)
-            if (useKey instanceof IKeyMappingExt ext) ext.truppware$setPressed(true);
+    /**
+     * SPAM block: tap right-click over and over instead of holding it, through the ordinary vanilla
+     * input path — the same call a real click makes.
+     *
+     * <p>The key is never forced DOWN, only clicked. That is what makes this a genuine spam rather
+     * than a stuck block: because keyUse reads as up, vanilla releases the item every tick on its own,
+     * so each click lands on a released hand and starts a fresh use. Holding the key instead would
+     * make every extra click a no-op, since vanilla skips startUseItem() while you are already using
+     * something — you would get one block and silence after it.</p>
+     *
+     * <p>Rate comes from BlockMin/BlockMax. One tap per tick is the game's ceiling, so setting both
+     * to 20 just pins it there.</p>
+     */
+    private void handleSpamBlockHit(Player target) {
+        if (mc.player == null) return;
+        if (!(mc.options.keyUse instanceof IKeyMappingExt ext)) return;
 
-
-
-
+        long now = System.currentTimeMillis();
+        if (now >= nextBlockTime) {
+            nextBlockTime = now + Math.max(1L, getBlockDelay());
+            ext.truppware$click();
+        }
+        // Report what the client is ACTUALLY doing rather than what we asked for — the block only
+        // exists on the ticks vanilla has the use running, and NoSlow keys off this.
+        blocking = mc.player.isUsingItem();
     }
 
     /**
@@ -801,45 +932,75 @@ public class Aura extends Module {
 
     private void handleBlockHit(Player target) {
         if (mc.player == null) return;
-        HitResult h = RaycastUtil.raycast(mc, 2.9, yaw, pitch);
-        if (h == null){
-            stopBlocking();
+
+        // ShieldBreaker is mid-swap and has dropped the block itself via a raw RELEASE. Leave the use
+        // key exactly as it is — pressing OR releasing it here would make vanilla emit a competing
+        // use/release packet into ShieldBreaker's carefully-separated ticks. It re-raises the block
+        // with a raw USE when it's done. The server is unblocked meanwhile, so tell NoSlow so.
+        if (ShieldBreaker.suppressAuraBlock) {
+            watchdogBlocking = false;
             return;
         }
 
-//
-        if(target.hurtTime == 0){
-            stopBlocking();
-            return;
-        }
-
-
-        if (!blockHit.isEnabled()) {
+        // Hard requirements — these cancel the block in EVERY mode.
+        if (!blockHit.isEnabled()
+                || !mc.player.getMainHandItem().is(net.minecraft.tags.ItemTags.SWORDS)) {
             stopBlocking();
             watchdogBlockTicks = 0;
-            return;
-        }
-
-        if (!mc.player.getMainHandItem().is(net.minecraft.tags.ItemTags.SWORDS)) {
-            stopBlocking();
-            watchdogBlockTicks = 0;
-            return;
-        }
-        if (!inAttackRange(target)) {
-            stopBlocking();
-            watchdogBlockTicks = 0;
-            return;
-        }
-        if (mc.player.hurtTime >= 8) {
-            stopBlocking();
+            watchdogBlocking = false;
             return;
         }
 
         if (blockMode.getCurrentMode().equals("Watchdog")) {
+            // FULL BLOCK: hold the sword up continuously for as long as we have a target and a sword.
+            // None of Normal's situational releases apply here — no crosshair-raycast gate, no "only
+            // while the target is in hurt time", no attack-range gate and no release when we get hit.
+            // 1.8 block-hitting lets us keep swinging with the block still held, so dropping it at any
+            // point only costs damage reduction. (Aura clears it when the target is lost / on disable.)
             handleWatchdogBlockHit(target);
-        } else {
-            handleNormalBlockHit(target);
+            watchdogBlocking = blocking;
+            return;
         }
+
+        if (blockMode.getCurrentMode().equals("Spam")) {
+            // Like Watchdog, none of Normal's situational releases apply — we spam for as long as
+            // there is a target and a sword, and the caller has already checked both.
+            handleSpamBlockHit(target);
+            watchdogBlocking = blocking;
+            return;
+        }
+
+        // --- Normal mode keeps its original situational gating, untouched. ---
+        HitResult h = RaycastUtil.raycast(mc, 2.9, yaw, pitch);
+        if (h == null){
+            stopBlocking();
+            watchdogBlocking = false;
+            return;
+        }
+
+        if(target.hurtTime == 0){
+            stopBlocking();
+            watchdogBlocking = false;
+            return;
+        }
+
+        if (!inAttackRange(target)) {
+            stopBlocking();
+            watchdogBlockTicks = 0;
+            watchdogBlocking = false;
+            return;
+        }
+        if (mc.player.hurtTime >= 8) {
+            stopBlocking();
+            watchdogBlocking = false;
+            return;
+        }
+
+        handleNormalBlockHit(target);
+        // Publish the real (live) block state so NoSlow's Prediction mode actually activates while the
+        // sword block is held — the keyUse-based handlers never set this, so it used to be stuck false
+        // and NoSlow never ran on Hypixel.
+        watchdogBlocking = blocking;
     }
 
     private float wrapDegrees(float value) {
@@ -863,6 +1024,12 @@ public class Aura extends Module {
             return;
         }
 
+        // Keep the static 'enabled' flag in sync with being on. onEnable() (which used to set it) is
+        // NOT called when the config restores us via setToggled(), so it was stuck false on a fresh
+        // game -> ShieldBreaker/AutoMace fell back to the crosshair path and ran slow. We tick only
+        // while toggled, so setting it here makes it reliably true without a manual re-toggle.
+        enabled = true;
+
         // Only act on the main-thread events we actually handle. The packet event is dispatched
         // on the NETWORK thread; doing world iteration (getTarget -> mc.levdwadsael.pld ayers()) there
         // races the main thread and throws ConcurrentModificationException -> disconnect.
@@ -874,7 +1041,11 @@ public class Aura extends Module {
             handleBlockHit(target);
         }
 
-        if (event instanceof EventRender) {
+        // EventFrame, not EventRender: the render event is dispatched from inside the HUD render,
+        // which vanilla skips completely while the HUD is hidden — so on F1 the aim used to freeze
+        // mid-flick and stay frozen. This one fires every frame regardless, and fires before the
+        // crosshair pick, so the rotation set here is the one mc.hitResult is built from.
+        if (event instanceof EventFrame) {
             if (mc.player == null || mc.level == null) return;
 
             Player target = getTarget();
@@ -970,6 +1141,7 @@ public class Aura extends Module {
                 rotationReleased = true;
                 attacking = false;
                 if (inCrit) resetCrit();
+                restoreForward();
                 return;
             }
 
@@ -978,66 +1150,87 @@ public class Aura extends Module {
 
             RotationUtil.set(yaw, pitch);
 
+            // ShieldBreaker is re-raising the sword block this tick with a raw USE. A USE and an
+            // ATTACK sharing a tick group is PacketOrderI, so sit this one out (rotation still ran).
+            if (ShieldBreaker.suppressAuraAttackTicks > 0) {
+                attacking = false;
+                return;
+            }
+
             if (mode1_21.isEnabled()) {
 
-                if (inCrit) {
-                    if (mc.player.onGround()) {
-                        resetCrit();
-                        return;
-                    }
-//yest
-                    long elapsed = critTimer.getElapsed();
-                    if (mc.player == null || mc.level == null) return;
-                    if (!critHit && elapsed >= critClickAt && !mc.player.isSprinting()) {
-                        if (mc.player.getAttackStrengthScale(0.0f) < 1.0f) return;
+                if (mc.gameMode == null) { attacking = false; return; }
 
-                        boolean aimed = aimedAtTarget(target);
-                        lookingAt = aimed;
-                        boolean canHit = aimed && !mc.player.isUsingItem()
-                                && !mc.player.isBlocking() && inAttackRange(target);
-                        // 1.21: only swing when we can actually hit (no extra cooldown-wasting clicks).
-                        if (canHit) {
-                            clickAttack(target, true);
-                            critHit = true;
-                        }
-                    }
+                boolean aimed = aimedAtTarget(target);
+                lookingAt = aimed;
 
-                    if (elapsed >= critResumeAt) resetCrit();
-                    return;
+                // A crit needs you airborne with fall distance, in open air (not water / not a ladder),
+                // and — crucially — NOT sprinting (a sprint hit overrides the crit). "rising" is the
+                // jump going up / the apex, where fallDistance is still 0 so a hit can't crit yet.
+                boolean openAir = !mc.player.onGround() && !mc.player.isInWater() && !mc.player.onClimbable();
+                boolean falling = openAir && mc.player.fallDistance > 0.0f;
+                boolean rising  = openAir && !falling;
+
+                // Back on the ground: re-arm the one free crit, and hand forward back unconditionally.
+                // Nothing below this point should ever leave the key released while grounded, and
+                // restoring it here means a crit interrupted by landing early can't strand your
+                // movement — the symptom being "it stopped sprinting even on the ground".
+                if (mc.player.onGround()) {
+                    critArmed = true;
+                    restoreForward();
                 }
 
-                if (!mc.player.onGround() && mc.player.getDeltaMovement().y > 0) {
+                // THE CRIT WINDOW BYPASSES THE CLICK TIMER.
+                //
+                // fallDistance goes above zero on one specific tick, and the descent of a jump is only
+                // a handful of ticks long. Making that moment queue behind the CPS timer is what turned
+                // jump hits into ordinary hits: by the time the timer came up, the window had closed.
+                // Here the first falling frame fires immediately instead.
+                //
+                // critArmed keeps it to ONE bypass per jump. Without it, "falling" stays true for the
+                // whole descent and we would hammer a click every tick until landing, which is both a
+                // burst no player produces and a waste of the cooldown. clickAttack still reschedules
+                // the timer afterwards, so the normal cadence picks up from the crit rather than
+                // stacking a second click on top of it.
+                boolean critWindow = crits.isEnabled() && critArmed && falling && !mc.player.isSprinting();
+
+                boolean ready = (canAttack() || critWindow) && inAttackRange(target)
+                        && mc.player.getAttackStrengthScale(0.0f) >= 1.0f
+                        && aimed && !mc.player.isUsingItem() && !mc.player.isBlocking();
+
+                if (rising) {
+                    // Hold the swing through the rise so the charged cooldown is spent on the crit on
+                    // the way DOWN — but do NOT touch sprint here.
+                    //
+                    // Shedding it on the way up dropped sprint on every single jump, and getting it
+                    // back is not symmetric: vanilla only re-enters a sprint on a fresh trigger, so
+                    // if you sprint by toggle or by double-tapping forward rather than holding the
+                    // key, re-pressing forward does not start it again and you stay walking after you
+                    // land. Sprint is only worth breaking in the one frame it actually blocks a crit,
+                    // which is on the way down.
+                    restoreForward();
                     attacking = false;
-                    return;
-                }
-                if (mc.player == null || mc.level == null) return;
-                if (!mc.player.onGround()) {
-                    if (mc.player.isSprinting() && inAttackRange(target)) {
-                        ((IKeyMappingExt) mc.options.keyUp).truppware$setPressed(false);
-                        mc.player.setSprinting(false);
-                        inCrit       = true;
-                        critHit      = false;
-                        critClickAt  = ThreadLocalRandom.current().nextLong(40, 65);
-                        critResumeAt = ThreadLocalRandom.current().nextLong(90, 120);
-                        critTimer.reset();
-                    }
-                    return;
-                }
-
-                if (mc.gameMode != null && canAttack() && inAttackRange(target)
-                        && mc.player.getAttackStrengthScale(0.0f) >= 1.0f) {
-                    boolean aimed = aimedAtTarget(target);
-                    lookingAt = aimed;
-                    boolean canHit = aimed && !mc.player.isUsingItem() && !mc.player.isBlocking();
-                    // 1.21 is cooldown-gated: only swing when we can actually hit, so there are no
-                    // extra arm-resetting clicks between real attacks. (1.8 spams; 1.21 must not.)
-                    if (canHit) {
-                        clickAttack(target, true);
-                    } else {
-                        attacking = false;
-                    }
+                } else if (!ready) {
+                    restoreForward();
+                    attacking = false;
+                } else if (crits.isEnabled() && falling && mc.player.isSprinting()) {
+                    // Fallback for a descent we entered without a rise — walking off a ledge, or a
+                    // target acquired mid-air. Drop sprint and cut forward input so we don't instantly
+                    // re-sprint; vanilla sends STOP_SPRINTING this tick and we land the crit NEXT tick,
+                    // once the server has the non-sprint state (attacking now would register as a
+                    // sprint hit, not a crit).
+                    mc.player.setSprinting(false);
+                    ((IKeyMappingExt) mc.options.keyUp).truppware$setPressed(false);
+                    sprintReleased = true;
+                    attacking = false;
                 } else {
-                    attacking = false;
+                    // falling + not sprinting -> CRIT; or grounded / water / ladder -> normal hit.
+                    clickAttack(target, true);
+                    // Spend the jump's bypass only if a click actually left — clickAttack refuses a
+                    // second click in the same tick, and consuming the arm on a refusal would throw
+                    // the crit away without ever swinging for it.
+                    if (falling && lastAttackTick == mc.player.tickCount) critArmed = false;
+                    restoreForward();
                 }
 
             } else {
@@ -1048,7 +1241,10 @@ public class Aura extends Module {
                 // — when the timer is up we just attack (still bounded by real reach). Damage is dealt
                 // only at TRUE attack range and when the hit-chance roll passes.
                 boolean los = !raycast.isEnabled() || targetVisible(target);   // Raycast off -> no LOS gate
-                if (mc.gameMode != null && canAttack() && los) {
+                // claimAttackTick keeps this to one click per tick like the 1.21 path — see the note
+                // there. It matters just as much here: a bare pre-range swing is still an animation
+                // packet, and two of those in a tick is no more vanilla than two attacks.
+                if (mc.gameMode != null && canAttack() && los && claimAttackTick()) {
                     boolean aimed = aimedAtTarget(target);
                     lookingAt = aimed;
                     boolean hit = aimed && inAttackRange(target) && rollHitChance();
@@ -1085,6 +1281,7 @@ public class Aura extends Module {
         yawVelocity   = 0f;
         pitchVelocity = 0f;
         inCrit        = false;
+        critArmed     = true;
         critHit       = false;
         nextBlockTime = 0L;
         unblockTime   = 0L;
@@ -1103,6 +1300,7 @@ public class Aura extends Module {
         reactUntil  = 0;
         moveStartMs = 0;
         lastFrameMs = 0;
+        sprintReleased = false;
         if (mc.player != null) {
             yaw   = mc.player.getYRot();
             pitch = mc.player.getXRot();
@@ -1129,5 +1327,6 @@ public class Aura extends Module {
         watchdogHolding = false;
         lastAttacking = false;
         if (inCrit) resetCrit();
+        restoreForward();
     }
 }

@@ -7,7 +7,8 @@
 		"KeyMappingMixin", "LivingEntityRendererMixin", "RenderTypeAccessor", "GameRendererMixin",
 		"ClientCommonNetworkHandlerMixin", "ClientConnectionMixin",
 		"ClientPlayerEntityMixin", "MultiPlayerGameModeMixin", "MixinKeyboardInput", "ClientPacketListenerMixin",
-		"MixinPlayer", "AnimationMixin", "KeyboardInputMixin", "EntityMixin", "LivingEntityMixin", "MixinLocalPlayer"
+		"MixinPlayer", "AnimationMixin", "KeyboardInputMixin", "EntityMixin", "LivingEntityMixin", "MixinLocalPlayer",
+		"CameraMixin", "BlockXRayMixin"
 	],
 	"injectors": {
 		"defaultRequire": 1
