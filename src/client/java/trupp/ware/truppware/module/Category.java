@@ -5,7 +5,8 @@ public enum Category {
     MOVEMENT,
     PLAYER,
     RENDER,
-    MISC
+    MISC,
+    BLATANT
 
 
 }

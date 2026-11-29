@@ -18,6 +18,8 @@ import trupp.ware.truppware.module.COMBAT.Aura;
 import trupp.ware.truppware.module.Manager;
 import trupp.ware.truppware.module.Module;
 import trupp.ware.truppware.module.player.Scaffold;
+import trupp.ware.truppware.module.render.ESP;
+import trupp.ware.truppware.module.render.Spinbot;
 import trupp.ware.util.RotationUtil;
 
 import java.util.Objects;
@@ -37,6 +39,8 @@ public abstract class LivingEntityRendererMixin<T extends LivingEntity, S extend
 
     @ModifyExpressionValue(method = "extractRenderState(Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/client/renderer/entity/state/LivingEntityRenderState;F)V", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/entity/LivingEntityRenderer;solveBodyRot(Lnet/minecraft/world/entity/LivingEntity;FF)F"))
     private float hookBodyYaw(float original, LivingEntity entity, S state, float tickDelta) {
+        float spin = Spinbot.yaw(tickDelta);
+        if (entity == Minecraft.getInstance().player && !Float.isNaN(spin)) return spin;
         if (entity != Minecraft.getInstance().player || !truppware$rotationActive()) {
             return original;
         }
@@ -45,6 +49,8 @@ public abstract class LivingEntityRendererMixin<T extends LivingEntity, S extend
 
     @ModifyExpressionValue(method = "extractRenderState(Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/client/renderer/entity/state/LivingEntityRenderState;F)V", at = @At(value = "INVOKE", target = "Lnet/minecraft/util/Mth;rotLerp(FFF)F"))
     private float hookHeadYaw(float original, LivingEntity entity, S state, float tickDelta) {
+        float spin = Spinbot.yaw(tickDelta);
+        if (entity == Minecraft.getInstance().player && !Float.isNaN(spin)) return spin;
         if (entity != Minecraft.getInstance().player || !truppware$rotationActive()) {
             return original;
         }
@@ -69,12 +75,13 @@ public abstract class LivingEntityRendererMixin<T extends LivingEntity, S extend
         TruppWareClient.trupp.onEvent(event, Timing.PRE);
 
 
-        for(Module m : Manager.trupp.modules) {
-            if(Objects.equals(m.name, "GlowEsp") && m.toggled) {
-                cir.setReturnValue(RenderTypes.outline(
-                        ((LivingEntityRenderer<T, S, ?>) (Object) this).getTextureLocation(state)
-                ));
-            }
+        // Silhouette mode only: the body itself becomes the outline. Glow mode leaves the body alone and
+        // colours vanilla's own glow instead (EntityRendererMixin).
+        ESP esp = ESP.instance;
+        if (esp != null && esp.toggled && esp.silhouette()) {
+            cir.setReturnValue(RenderTypes.outline(
+                    ((LivingEntityRenderer<T, S, ?>) (Object) this).getTextureLocation(state)
+            ));
         }
 
     }

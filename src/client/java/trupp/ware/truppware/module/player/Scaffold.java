@@ -21,11 +21,17 @@ import trupp.ware.event.events.*;
 import trupp.ware.interfaces.IKeyMappingExt;
 import trupp.ware.truppware.module.Category;
 import trupp.ware.truppware.module.Module;
+import trupp.ware.truppware.module.COMBAT.AimRecorder;
 import trupp.ware.truppware.module.settings.BooleanSetting;
+import trupp.ware.truppware.module.settings.ModeSetting;
 import trupp.ware.truppware.module.settings.NumberSetting;
 import trupp.ware.util.DirectionalInput;
 import trupp.ware.util.RotationUtil;
+import trupp.ware.util.aim.AimModel;
+import trupp.ware.util.aim.AimNet;
+import trupp.ware.util.aim.NeuralAim;
 
+import java.util.List;
 import java.util.Random;
 
 public class Scaffold extends Module {
@@ -63,12 +69,23 @@ public class Scaffold extends Module {
     private boolean tellyHasJumped = false;
 
     public BooleanSetting telly = new BooleanSetting("Telly", false);
+    /**
+     * Telly: ticks in the air before placing — a straight bridge, a diagonal one, and with jump held
+     * (building upward as you go). The aim starts swinging round two ticks earlier, so it's on the
+     * block by the time placing opens. Higher waits longer into the jump: more forward momentum
+     * before you commit, less margin to get the block down.
+     */
+    public NumberSetting tellyStraight = new NumberSetting("TellyStraight", 0, 8, 6, 1);
+    public NumberSetting tellyDiagonal = new NumberSetting("TellyDiagonal", 0, 8, 4, 1);
+    public NumberSetting tellyUp = new NumberSetting("TellyUp", 0, 8, 1, 1);
+    /** Telly: how fast the aim swings round mid-air, on top of RotationSpeed. */
+    public NumberSetting tellyRotSpeed = new NumberSetting("TellyRotSpeed", 0.5, 3.0, 1.5, 0.1);
     // Sneak at EVERY edge. Off by default now — this is what made it crouch on every single block.
     // The crouch that matters is the aim-not-ready one in the movement handler, which only fires
     // for a genuine turn (first block / change of direction), the way a real player sneaks to line
     // up and then just bridges.
     public BooleanSetting safeWalk = new BooleanSetting("SafeWalk", false);
-    // Randomised gap between placements (ms). A scaffold that places on EVERY tick is a perfectly
+    // Randomised gap between placements (ms). A scaffold thatd places on EVERY tick is a perfectly
     // uniform 50ms cadence — the most obvious tell there is. This breaks that up.
     public NumberSetting minPlaceDelay = new NumberSetting("MinPlaceDelay", 0, 300, 30, 5);
     public NumberSetting maxPlaceDelay = new NumberSetting("MaxPlaceDelay", 0, 1000, 110, 5);
@@ -77,6 +94,72 @@ public class Scaffold extends Module {
     // How fast the aim turns onto the block. 1.0 = the tuned "nice, unhurried" feel; lower is lazier,
     // higher snappier. Scales both the per-frame gain and the speed cap, in every rotation path.
     public NumberSetting rotationSpeed = new NumberSetting("RotationSpeed", 0.3, 3.0, 1.0, 0.1);
+    /**
+     * Normal: Scaffold's own easing turn. Neural: your own hand, turning onto the face Scaffold picks —
+     * your bridging if you've recorded it (AimRecorder Bridge), else your fight aim. Falls back to
+     * Normal until either is trained, and for Telly.
+     */
+    public ModeSetting rotMode = new ModeSetting("RotMode", List.of("Normal", "Neural"));
+    /**
+     * Neural: how tightly it lines up on the face while you back up. 1 = always lined up, lower = more
+     * of your own wander. The click itself is always pulled fully onto the face (only 0 turns that
+     * off too).
+     */
+    public NumberSetting neuralPull = new NumberSetting("NeuralPull", 0, 1, 0.8, 0.05);
+
+    // ---- Neural ----
+    private final NeuralAim neural = new NeuralAim();
+    /** The frames have a face picked for the tick's turn to go at. */
+    private boolean neuralHasTarget = false;
+    /** Next tick's click will be from past the edge — the face is there to hit, and has to be. */
+    private boolean neuralDue = false;
+    /** Crouched at this edge because the click wasn't ready: stays down until the block is in. */
+    private boolean neuralCrouch = false;
+    /** Last tick's stored velocity — with how far we actually went, gives this tick's push. */
+    private Vec3 lastVelocity = Vec3.ZERO;
+    /** Where this tick's move is expected to take us (see predictStep). */
+    private Vec3 nextStep = Vec3.ZERO;
+    /** The tick a block last went down — that tick's rotation is pinned to the click. */
+    private int placedTick = Integer.MIN_VALUE;
+
+    /** When the module was turned on — Telly bridges normally for its first moments (see tellyActive). */
+    private long enabledAt = 0L;
+    /** Telly places normally for this long after enabling, so there's a bridge to jump off. */
+    private static final long TELLY_SAFE_MS = 400;
+
+    /**
+     * Telly is doing its thing. For the first TELLY_SAFE_MS it bridges the normal way instead — you
+     * usually turn scaffold on standing at an edge, and the first block has to go down before there
+     * is anything to telly off.
+     */
+    private boolean tellyActive() {
+        return telly.isEnabled() && System.currentTimeMillis() - enabledAt >= TELLY_SAFE_MS;
+    }
+
+    /** Jump held on the keyboard — Telly then builds upward as it goes. */
+    private boolean jumpHeld() {
+        return com.mojang.blaze3d.platform.InputConstants.isKeyDown(mc.getWindow(),
+                mc.options.keyJump.getDefaultKey().getValue());
+    }
+
+    private boolean moveKeys() {
+        return mc.options.keyUp.isDown() || mc.options.keyDown.isDown()
+                || mc.options.keyLeft.isDown() || mc.options.keyRight.isDown();
+    }
+
+    /** A diagonal bridge: facing between the compass points, or strafing. */
+    private boolean tellyDiagonalNow() {
+        if (mc.player == null) return false;
+        float d = mc.player.getYRot() % 90f;
+        if (d < 0) d += 90f;
+        return (d > 20f && d < 70f) || mc.options.keyLeft.isDown() || mc.options.keyRight.isDown();
+    }
+
+    /** Air ticks before placing opens, for how we're bridging right now. */
+    private int tellyNeed() {
+        if (jumpHeld()) return (int) tellyUp.getNum();
+        return (int) (tellyDiagonalNow() ? tellyDiagonal.getNum() : tellyStraight.getNum());
+    }
 
     /** Wall-clock time the next placement is allowed (ms). */
     private long nextPlaceAt = 0L;
@@ -90,12 +173,13 @@ public class Scaffold extends Module {
     private long  nextAimNoiseAt = 0L;
 
     /** Angular error (deg) between the current aim and the block, refreshed every render frame. The
-     *  movement handler reads it to decide whether a crouch is actually warranted. */
+     *  movement handler reads it to decide whether a crouch is actually warranted. dw*/
     private float aimErrDeg = 999f;
 
     public Scaffold() {
         super("Scaffold", Category.PLAYER, "Smart scaffold", GLFW.GLFW_KEY_X);
-        addSettings(telly, safeWalk, minPlaceDelay, maxPlaceDelay, humanize, rotationSpeed);
+        addSettings(telly, tellyStraight, tellyDiagonal, tellyUp, tellyRotSpeed,
+                safeWalk, minPlaceDelay, maxPlaceDelay, humanize, rotationSpeed, rotMode, neuralPull);
     }
 
     /**
@@ -216,6 +300,8 @@ public class Scaffold extends Module {
 
     @Override
     public void onEvent(Event e, Timing time) {
+        // FastTower is pillaring: its rotation, its clicks, its jump. Stand aside until it's done.
+        if (FastTower.towering()) return;
 
         if (e instanceof EventMovementInput moveEvent) {
             if (!rotating) return;
@@ -237,8 +323,23 @@ public class Scaffold extends Module {
             // reintroduce the crouch-on-every-block behaviour. It only engages once the delay is set
             // longer than a block of travel, where the choice is between shuffling at the edge and
             // walking off the end of the bridge.
-            if (!telly.isEnabled() && isOnEdge()
-                    && (aimErrDeg > 12f || System.currentTimeMillis() < nextPlaceAt)) {
+            //
+            // Neural measures its error as how far next tick's click would be off the face itself, not
+            // off a point, so a few degrees there is a real miss (the pull closes ~4 in a tick or two),
+            // and once that click is from past the edge, any miss at all is the fall. And once it's
+            // crouched at an edge it stays down until that block is in: standing up speeds you up just
+            // as the next click is being aimed for the pace you were going.
+            boolean edge = isOnEdge();
+            boolean aimNotReady;
+            if (neuralOn()) {
+                if (!edge) neuralCrouch = false;
+                else if (aimErrDeg > 4f || (neuralDue && aimErrDeg > 0f)) neuralCrouch = true;
+                aimNotReady = neuralCrouch;
+            } else {
+                aimNotReady = aimErrDeg > 12f;
+            }
+            if (!tellyActive() && edge
+                    && (aimNotReady || System.currentTimeMillis() < nextPlaceAt)) {
                 moveEvent.setSneak(true);
             }
 
@@ -278,6 +379,7 @@ public class Scaffold extends Module {
         // crosshair pick, so the rotation we settle here is the one mc.hitResult is picked with.
         if (e instanceof EventFrame) {
             if (mc.player == null || mc.level == null) return;
+            neuralHasTarget = false;
 
             if (findBlockSlot() == -1) {
                 rotating = false;
@@ -320,7 +422,7 @@ public class Scaffold extends Module {
                 cachedHitVec = null;
                 targetPlacement = null;
 
-                if (telly.isEnabled() && tellyLockedY != Integer.MIN_VALUE) {
+                if (tellyActive() && tellyLockedY != Integer.MIN_VALUE) {
                     Vec3 mot = player.getDeltaMovement();
                     double motLen = Math.sqrt(mot.x * mot.x + mot.z * mot.z);
                     int aheadX = feet.getX();
@@ -329,7 +431,18 @@ public class Scaffold extends Module {
                         aheadX = (int) Math.round(feet.getX() + (mot.x / motLen));
                         aheadZ = (int) Math.round(feet.getZ() + (mot.z / motLen));
                     }
-                    BlockPos placeCell = new BlockPos(aheadX, tellyLockedY, aheadZ);
+                    // Which cell: jump held builds up — the cell right under us once we've risen above
+                    // the bridge. Otherwise the bridge's own level: the cell we're about to land on
+                    // first, and only once that's filled, the one ahead of it.
+                    BlockPos placeCell = null;
+                    if (jumpHeld()) {
+                        BlockPos under = BlockPos.containing(player.getX(), player.getY() - 1.0, player.getZ());
+                        if (under.getY() > tellyLockedY && isFree(under) && canPlaceAgainst(under.below())) placeCell = under;
+                    }
+                    if (placeCell == null) {
+                        BlockPos landing = new BlockPos(feet.getX(), tellyLockedY, feet.getZ());
+                        placeCell = isFree(landing) ? landing : new BlockPos(aheadX, tellyLockedY, aheadZ);
+                    }
 
                     if (isFree(placeCell)) {
                         BlockPos[] supports = {
@@ -463,7 +576,7 @@ public class Scaffold extends Module {
                     }
                 }
 
-                if (!telly.isEnabled()) {
+                if (!tellyActive()) {
                     Float faceYaw = getBridgeFaceYaw(player);
                     if (faceYaw != null) {
                         // HYSTERESIS. A bucket edge sits 22.5 degrees from its centre, so a heading
@@ -485,7 +598,7 @@ public class Scaffold extends Module {
                 }
             }
 
-            if (telly.isEnabled()) {
+            if (tellyActive()) {
                 LocalPlayer p = mc.player;
 
                 if (pendingStackBase != null
@@ -526,30 +639,38 @@ public class Scaffold extends Module {
 
                 float telTargetYaw;
                 float telTargetPitch;
+                float turnSpeed = 1.0f;
 
-                if (!tellyHasJumped) {
-                    telTargetYaw = tellyMoveYaw;
-                    telTargetPitch = 0f;
+                // On the ground (and early in the jump): face where we're going, so the jump is a
+                // full sprint-jump in the direction we look — that forward push is what telly runs on.
+                // From two ticks before placing opens: swing round onto the ACTUAL face we'll click.
+                // The old aim went straight back along our motion, which misses the face whenever the
+                // support sits off to one side — and since we only click once the crosshair is truly on
+                // the block, a miss there meant no block and a fall.
+                boolean turnNow = !p.onGround() && airTicks >= Math.max(1, tellyNeed() - 2)
+                        && cachedSupport != null && cachedHitVec != null;
+                if (turnNow) {
+                    Vec3 eye = p.getEyePosition(1.0f);
+                    double pdx = cachedHitVec.x - eye.x;
+                    double pdy = cachedHitVec.y - eye.y;
+                    double pdz = cachedHitVec.z - eye.z;
+                    double pdistXZ = Math.sqrt(pdx * pdx + pdz * pdz);
+                    telTargetYaw = (float) (Math.toDegrees(Math.atan2(pdz, pdx)) - 90.0);
+                    telTargetPitch = (float) (-Math.toDegrees(Math.atan2(pdy, pdistXZ)));
+                    telTargetPitch = Math.max(-90f, Math.min(90f, telTargetPitch));
+                    turnSpeed = (float) (tellyRotSpeed.getNum() * rotationSpeed.getNum());
                 } else {
-                    telTargetYaw = wrapDegrees(tellyMoveYaw + 180f);
-
-                    if (cachedSupport != null && cachedHitVec != null) {
-                        Vec3 eye = p.getEyePosition(1.0f);
-                        double pdy = cachedHitVec.y - eye.y;
-                        double pdx = cachedHitVec.x - eye.x;
-                        double pdz = cachedHitVec.z - eye.z;
-                        double pdistXZ = Math.sqrt(pdx * pdx + pdz * pdz);
-                        telTargetPitch = (float) (-Math.toDegrees(Math.atan2(pdy, pdistXZ)));
-                        telTargetPitch = Math.max(-90f, Math.min(90f, telTargetPitch));
-                    } else {
-                        telTargetPitch = 75f;
-                    }
+                    telTargetYaw = tellyMoveYaw;
+                    // Looking down ahead rather than at the horizon: the swing back onto the block is
+                    // then mostly yaw, and a shorter swing is ready sooner.
+                    telTargetPitch = 60f;
+                    turnSpeed = (float) (1.6 * rotationSpeed.getNum());
                 }
 
-                float[] yawRes = smoothTurn(currentYaw, telTargetYaw, yawVelocity, true);
+                float[] yawRes = smoothTurn(currentYaw, telTargetYaw, yawVelocity, true, turnSpeed);
                 currentYaw = yawRes[0]; yawVelocity = yawRes[1];
 
-                float[] pitchRes = smoothTurn(currentPitch, telTargetPitch, pitchVelocity, false);
+                float[] pitchRes = smoothTurn(currentPitch, telTargetPitch, pitchVelocity, false, turnSpeed);
                 currentPitch = pitchRes[0]; pitchVelocity = pitchRes[1];
 
                 currentYaw = snapGcd(currentYaw);
@@ -618,6 +739,25 @@ public class Scaffold extends Module {
 
             float absYaw = Math.abs(yawDiff);
             float absPitch = Math.abs(pitchDiff);
+
+            // Neural: the frames only decide WHERE (the face, above); the turn there is made once a
+            // tick in the tick handler, by your network, which also scores it (aimErrDeg). Frames
+            // hold that tick's rotation and draw the glide.
+            if (neuralOn() && cachedFace != null) {
+                neuralHasTarget = true;
+                if (!neural.engaged()) {
+                    // Until its first turn, hold what's on the wire — no jump on taking over.
+                    currentYaw = RotationUtil.serverYaw;
+                    currentPitch = RotationUtil.serverPitch;
+                    aimErrDeg = 999f;
+                }
+                RotationUtil.set(currentYaw, currentPitch);
+                if (neural.engaged()) {
+                    float pt = mc.getDeltaTracker().getGameTimeDeltaPartialTick(true);
+                    RotationUtil.setRender(neural.renderYaw(pt), neural.renderPitch(pt));
+                }
+                return;
+            }
             aimErrDeg = (float) Math.sqrt(yawDiff * yawDiff + pitchDiff * pitchDiff);
 
             if (lockedBridgeDirEnum != null) {
@@ -748,32 +888,109 @@ public class Scaffold extends Module {
         if (e instanceof EventTick) {
             if (time == Timing.POST) return;
             if (mc.player == null || mc.level == null) return;
-            if (mc.mouseHandler.isRightPressed()) return;
-
-            LocalPlayer player = mc.player;
-
-            int slot = findBlockSlot();
-            if (slot == -1) return;
-
-            BlockPos below = BlockPos.containing(
-                    player.getX(),
-                    player.getY() - 0.05,
-                    player.getZ()
-            );
-
-            if (telly.isEnabled()) {
-                handleTelly(player, below, slot);
-                return;
-            }
-
-            if (!isFree(below)) return;
-            if (cachedSupport == null || cachedHitVec == null || cachedFace == null) return;
-
-            placeBlock(player, slot);
+            // Neural's rotation history: what's about to go out, every tick.
+            neural.observe(RotationUtil.serverYaw, RotationUtil.serverPitch, mc.player.tickCount);
+            predictStep(mc.player);
+            // Place first — the click goes along the rotation the last frames picked with — then turn.
+            placeTick();
+            neuralTick();
         }
     }
 
+    private void placeTick() {
+        if (mc.mouseHandler.isRightPressed()) return;
+
+        LocalPlayer player = mc.player;
+
+        int slot = findBlockSlot();
+        if (slot == -1) return;
+
+        BlockPos below = BlockPos.containing(
+                player.getX(),
+                player.getY() - 0.05,
+                player.getZ()
+        );
+
+        if (tellyActive()) {
+            handleTelly(player, below, slot);
+            return;
+        }
+
+        if (!isFree(below)) return;
+        if (cachedSupport == null || cachedHitVec == null || cachedFace == null) return;
+
+        placeBlock(player, slot);
+    }
+
+    /** RotMode Neural, a trained aim to use, and not Telly (its timing is its own). */
+    private boolean neuralOn() {
+        return rotMode.getCurrentMode().equals("Neural") && neuralNet() != null && !neural.failed() && !tellyActive();
+    }
+
+    /** Your bridging if it's been trained, else your fight aim, else null. */
+    private static AimNet neuralNet() {
+        AimNet bridge = AimModel.BRIDGE.get();
+        return bridge != null ? bridge : AimModel.COMBAT.get();
+    }
+
+    /** Neural: one turn this tick, the one your hand would make toward the face the frames picked. */
+    private void neuralTick() {
+        if (!neuralOn() || !neuralHasTarget || !rotating || mc.player == null
+                || cachedSupport == null || cachedFace == null) {
+            neural.reset();
+            neuralDue = false;
+            neuralCrouch = false;
+            return;
+        }
+        if (placedTick == mc.player.tickCount) {
+            // A block went down this tick and its rotation is pinned to the click: no turn this tick.
+            neural.hold();
+            return;
+        }
+        LocalPlayer p = mc.player;
+        AimNet net = neuralNet();
+        AABB box = NeuralAim.outline(mc.level, cachedSupport);
+        // The rotation made now is clicked with at the start of next tick, after this tick's move:
+        // aim from there.
+        Vec3 clickEye = p.getEyePosition().add(nextStep);
+        float[] r = neural.stepBlock(p.getEyePosition(), clickEye, box, cachedFace,
+                cachedSupport.hashCode() * 31 + cachedFace.ordinal(), net, net == AimModel.BRIDGE.get(),
+                AimRecorder.randomnessNow(), AimRecorder.smoothNow(), neuralPull.getNum());
+        if (r == null) return;
+        currentYaw = r[0];
+        currentPitch = r[1];
+        yawVelocity = 0f;
+        pitchVelocity = 0f;
+        RotationUtil.set(currentYaw, currentPitch);
+        // For this tick's movement: would that click land? (See the edge crouch.)
+        aimErrDeg = (float) NeuralAim.faceMiss(currentYaw, currentPitch, clickEye, box, cachedFace);
+        neuralDue = NeuralAim.faceOut(clickEye, box, cachedFace) > 0;
+    }
+
+    /**
+     * How far this tick's move will take us — Neural aims from there. Vanilla moves by the stored
+     * velocity plus the tick's push from the keys; the push isn't known yet, so take last tick's:
+     * how far we went, less the velocity we went with. Exact while the keys stay the same, and
+     * unlike the stored velocity alone (friction has already taken nearly half off it) it doesn't
+     * fall short. Vertically: nothing on the ground, else the stored velocity — gravity comes after.
+     */
+    private void predictStep(LocalPlayer p) {
+        Vec3 v = p.getDeltaMovement();
+        Vec3 went = p.position().subtract(p.xo, p.yo, p.zo);
+        Vec3 push = went.subtract(lastVelocity);
+        lastVelocity = v;
+        double x = v.x + push.x, z = v.z + push.z;
+        // Pinned at a sneaking edge the estimate can come out backwards: call that standing still.
+        if (x * went.x + z * went.z < 0) x = z = 0;
+        nextStep = new Vec3(x, p.onGround() ? 0 : v.y, z);
+    }
+
     private float[] smoothTurn(float current, float target, float velocity, boolean isYaw) {
+        return smoothTurn(current, target, velocity, isYaw, 1.0f);
+    }
+
+    /** As above, with the step and its cap scaled by {@code speed}. */
+    private float[] smoothTurn(float current, float target, float velocity, boolean isYaw, float speed) {
         float delta = isYaw ? wrapDegrees(target - current) : (target - current);
         float absDelta = Math.abs(delta);
 
@@ -788,9 +1005,9 @@ public class Scaffold extends Module {
         float t = Math.min(absDelta / 140f, 1.0f);
         float ease = t * t * (3f - 2f * t);
 
-        float step = absDelta * 0.10f + ease * 4.5f;
+        float step = (absDelta * 0.10f + ease * 4.5f) * speed;
         step = Math.min(step, absDelta);
-        step = Math.min(step, 12f);
+        step = Math.min(step, 12f * speed);
 
         float desiredVel = (delta > 0 ? step : -step);
 
@@ -831,46 +1048,42 @@ public class Scaffold extends Module {
         return BridgeDir.SOUTHEAST;
     }
 
+    /**
+     * Telly, each tick: sprint-jump off the bridge facing forward, then — once we've been in the air
+     * TellyStraight / TellyDiagonal / TellyUp ticks — place every block that's needed until we land.
+     * Never places on the ground; that's the point.
+     */
     private void handleTelly(LocalPlayer player, BlockPos below, int slot) {
-        if (player.onGround()) {
-            tellyLockedY = below.getY();
-        }
-
         boolean onGround = player.onGround();
-
         if (onGround) {
+            tellyLockedY = below.getY();
             airTicks = 0;
         } else {
             airTicks++;
         }
 
-        ((IKeyMappingExt) mc.options.keySprint).truppware$setPressed(true);
-        player.setSprinting(true);
-
+        boolean moving = moveKeys();
         boolean facingForward = Math.abs(wrapDegrees(tellyMoveYaw - currentYaw)) < 25f;
 
-        if (onGround) {
-            if (!wasOnGround) {
-                tellyHasJumped = false;
-            }
-            if (facingForward) {
-                ((IKeyMappingExt) mc.options.keyJump).truppware$setPressed(true);
-                tellyHasJumped = true;
-            } else {
-                ((IKeyMappingExt) mc.options.keyJump).truppware$setPressed(false);
-            }
-        } else {
-            ((IKeyMappingExt) mc.options.keyJump).truppware$setPressed(false);
-        }
+        // Sprint only where it can actually hold: on the ground, facing forward. Mid-air we face back
+        // at the block, our movement is remapped to "backward", and the game drops sprint — forcing it
+        // back on every tick just flipped it on and off and spammed sprint packets.
+        ((IKeyMappingExt) mc.options.keySprint).truppware$setPressed(moving);
+        if (onGround && moving && facingForward) player.setSprinting(true);
+
+        // Jump: only while moving (or building up with jump held), only facing forward, so every jump
+        // is a full sprint-jump in our direction.
+        boolean jump = onGround && (jumpHeld() || (moving && facingForward));
+        ((IKeyMappingExt) mc.options.keyJump).truppware$setPressed(jump);
+        if (jump) tellyHasJumped = true;
         wasOnGround = onGround;
 
         if (tellyLockedY == Integer.MIN_VALUE) return;
-        if (cachedSupport == null || cachedHitVec == null || cachedFace == null) return;
-        if (targetPlacement == null || targetPlacement.getY() != tellyLockedY) return;
-        if (!tellyHasJumped) return;
         if (onGround) return;
-
-        if (airTicks < 4) return;
+        if (airTicks < tellyNeed()) return;
+        if (cachedSupport == null || cachedHitVec == null || cachedFace == null || targetPlacement == null) return;
+        // Building up (jump held) may place above the bridge; otherwise only at its level.
+        if (!jumpHeld() && targetPlacement.getY() != tellyLockedY) return;
 
         Vec3 eye = player.getEyePosition(1.0f);
         double distToHit = eye.distanceTo(cachedHitVec);
@@ -1084,6 +1297,8 @@ public class Scaffold extends Module {
         // opening a container, and a real bridging player doesn't sneak to place.
         ((IKeyMappingExt) mc.options.keyUse).truppware$click();
         nextPlaceAt = System.currentTimeMillis() + nextPlaceDelay();
+        placedTick = player.tickCount;
+        neuralCrouch = false;
     }
 
     private BlockPos findNearestBlock(BlockPos feet) {
@@ -1220,14 +1435,21 @@ public class Scaffold extends Module {
     @Override
     public void onEnable() {
         enabled  = true;
+        enabledAt = System.currentTimeMillis();
         rotating = true;
+        neural.restart();
+        neuralHasTarget = false;
+        neuralDue = false;
+        neuralCrouch = false;
+        lastVelocity = Vec3.ZERO;
+        nextStep = Vec3.ZERO;
         if (mc.player != null) {
-            currentYaw   = mc.player.getYRot();
-            currentPitch = mc.player.getXRot();
+            // Carry on from the rotation already on the wire (your look, or another module's aim
+            // still easing back) instead of writing your look over it — that snapped in one frame.
+            currentYaw   = RotationUtil.serverYaw;
+            currentPitch = RotationUtil.serverPitch;
             lockedYaw    = mc.player.getYRot();
             tellyMoveYaw = mc.player.getYRot();
-            RotationUtil.serverYaw   = currentYaw;
-            RotationUtil.serverPitch = currentPitch;
             tellyLockedY = (int) Math.floor(mc.player.getY()) - 1;
         }
         yawVelocity   = 0f;
@@ -1256,6 +1478,10 @@ public class Scaffold extends Module {
     public void OnDisable() {
         enabled       = false;
         rotating      = false;
+        neural.restart();
+        neuralHasTarget = false;
+        neuralDue = false;
+        neuralCrouch = false;
         cachedSupport = null;
         cachedFace    = null;
         cachedHitVec  = null;
@@ -1264,7 +1490,8 @@ public class Scaffold extends Module {
         lockedBridgeDirEnum = null;
         if (mc.player != null) {
             mc.player.setShiftKeyDown(false);
-            ((IKeyMappingExt) mc.options.keyJump).truppware$setPressed(false);
+            // Hand the keys back as they physically are, not just "up".
+            ((IKeyMappingExt) mc.options.keyJump).truppware$setPressed(jumpHeld());
             ((IKeyMappingExt) mc.options.keySprint).truppware$setPressed(false);
         }
         tellyLockedY = Integer.MIN_VALUE;

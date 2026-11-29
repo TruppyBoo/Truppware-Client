@@ -12,6 +12,8 @@ import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.HumanoidArm;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.ItemUseAnimation;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.item.ItemDisplayContext;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -23,6 +25,7 @@ import trupp.ware.TruppWareClient;
 import trupp.ware.event.events.EventItemRender;
 import trupp.ware.event.events.Timing;
 import trupp.ware.truppware.module.render.Animation;
+import trupp.ware.truppware.module.render.ItemGlow;
 
 @Mixin(ItemInHandRenderer.class)
 public class AnimationMixin {
@@ -110,6 +113,20 @@ public class AnimationMixin {
     }
 
 
+    // ── 3. Hit animation — replaces vanilla's swingArm (bob + swing rotation) ──
+    //
+    // In 1.21.11 the swing is wrapped in swingArm, which renderArmWithItem calls from the
+    // not-using-an-item branch. The block branch never reaches it, so this cannot stack on top of a
+    // block animation. A use animation that swings (rather than the plain hit) is left alone.
+    @Inject(method = "swingArm", at = @At("HEAD"), cancellable = true)
+    private void truppware$hitAnimation(float swingProgress, PoseStack matrices, int side, HumanoidArm arm,
+                                        CallbackInfo ci) {
+        Animation anim = Animation.instance;
+        if (anim == null || !anim.toggled) return;
+        if (minecraft.player != null && minecraft.player.isUsingItem()) return;
+        if (anim.applySwing(matrices, arm, swingProgress)) ci.cancel();
+    }
+
     @ModifyExpressionValue(
             method = "renderArmWithItem",
             at = @At(value = "INVOKE", target = "Lnet/minecraft/world/item/ItemStack;getUseAnimation()Lnet/minecraft/world/item/ItemUseAnimation;", ordinal = 0)
@@ -152,5 +169,28 @@ public class AnimationMixin {
         EventItemRender event = EventItemRender.LAST;
         if (event != null && event.isFakeSwordBlock()) return 7200;
         return original;
+    }
+
+    /** 1.8Hit — see Animation.oldHit. The swap scale is what makes the hand dip after a hit. */
+    @ModifyExpressionValue(method = "tick", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/client/player/LocalPlayer;getItemSwapScale(F)F"))
+    private float truppware$oldHit(float original) {
+        Animation a = Animation.instance;
+        return a != null && a.toggled && a.oldHit.isEnabled() ? 1.0f : original;
+    }
+
+    /** ItemGlow: while a first-person item is being built, its stack shimmers; and note where it is. */
+    @Inject(method = "renderItem", at = @At("HEAD"))
+    private void truppware$itemGlowStart(LivingEntity entity, ItemStack stack, ItemDisplayContext ctx, PoseStack pose,
+                                         SubmitNodeCollector collector, int light, CallbackInfo ci) {
+        if (!ctx.firstPerson()) return;
+        ItemGlow.renderingHeld = true;
+        ItemGlow.captureHeld(ctx, new org.joml.Matrix4f(pose.last().pose()), stack);
+    }
+
+    @Inject(method = "renderItem", at = @At("RETURN"))
+    private void truppware$itemGlowEnd(LivingEntity entity, ItemStack stack, ItemDisplayContext ctx, PoseStack pose,
+                                       SubmitNodeCollector collector, int light, CallbackInfo ci) {
+        ItemGlow.renderingHeld = false;
     }
 }

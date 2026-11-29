@@ -27,16 +27,21 @@ public class BoxESP extends Module {
 
     private final Minecraft mc = Minecraft.getInstance();
 
-    public ModeSetting color    = new ModeSetting("Color", List.of("Rainbow", "Health", "Static"));
+    public ModeSetting color    = new ModeSetting("Color", List.of("Rainbow", "Health", "Static", "Theme"));
     public NumberSetting width  = new NumberSetting("Line Width", 0.5, 4.0, 1.6, 0.1);
     public NumberSetting alpha  = new NumberSetting("Opacity",    20,  255, 230, 5);
     public BooleanSetting glow  = new BooleanSetting("Glow", true);
+    /** How far the glow spreads — more passes, wider and fainter. */
+    public NumberSetting glowSize = new NumberSetting("Glow Size", 1, 5, 3, 1);
+    /** A faint fill inside the box, lit by the same colour. */
+    public BooleanSetting fill  = new BooleanSetting("Fill", true);
+    public NumberSetting fillAlpha = new NumberSetting("Fill Opacity", 5, 120, 35, 5);
     public BooleanSetting tracers = new BooleanSetting("Tracers", false);
     public BooleanSetting self  = new BooleanSetting("Include Self", false);
 
     public BoxESP() {
         super("BoxESP", Category.RENDER, "Slick 3D box ESP", -1);
-        addSettings(color, width, alpha, glow, tracers, self);
+        addSettings(color, width, alpha, glow, glowSize, fill, fillAlpha, tracers, self);
     }
 
     @Override
@@ -63,13 +68,24 @@ public class BoxESP extends Module {
             int rgb = colorFor(p, i) & 0xFFFFFF;
             int main = (a << 24) | rgb;
 
-            // Subtle outer glow: a slightly larger, fainter, thicker box behind the main one.
+            if (fill.isEnabled()) {
+                Render3DUtil.fillBox(event, box, ((int) fillAlpha.getNum() << 24) | rgb);
+            }
+
+            // Bloom: the same box again, wider and fainter each pass, so the edges seem to give off
+            // light instead of just being lines. Drawn outermost first so the core sits on top.
             if (glow.isEnabled()) {
-                int glowCol = ((a / 4) << 24) | rgb;
-                Render3DUtil.drawBox(event, box.inflate(0.06), glowCol, lw * 2.4f);
+                int passes = (int) glowSize.getNum();
+                for (int k = passes; k >= 1; k--) {
+                    float f = k / (float) passes;
+                    int ga = Math.max(4, Math.round(a * 0.42f * (1f - f * 0.82f)));
+                    Render3DUtil.drawBox(event, box.inflate(0.012 * k), (ga << 24) | rgb, lw * (1.5f + 2.6f * k));
+                }
             }
 
             Render3DUtil.drawBox(event, box, main, lw);
+            // A brighter, thinner core down the middle of each edge — the hot centre of the glow.
+            if (glow.isEnabled()) Render3DUtil.drawBox(event, box, (Math.min(255, a) << 24) | lighten(rgb), Math.max(0.6f, lw * 0.45f));
 
             if (tracers.isEnabled()) {
                 Vector3fc fwd = mc.gameRenderer.getMainCamera().forwardVector();
@@ -84,6 +100,12 @@ public class BoxESP extends Module {
         }
     }
 
+    /** Halfway to white — the core of a glow is paler than its edge. */
+    private static int lighten(int rgb) {
+        int r = (rgb >> 16) & 0xFF, g = (rgb >> 8) & 0xFF, b = rgb & 0xFF;
+        return (((r + 255) / 2) << 16) | (((g + 255) / 2) << 8) | ((b + 255) / 2);
+    }
+
     private int colorFor(AbstractClientPlayer p, int index) {
         switch (color.getCurrentMode()) {
             case "Health": {
@@ -94,6 +116,8 @@ public class BoxESP extends Module {
             }
             case "Static":
                 return 0x00E5FF;
+            case "Theme":
+                return trupp.ware.util.Theme.ACCENT & 0xFFFFFF;
             default: // Rainbow
                 return ColourUtil.getRainbow(index * 60, 3f);
         }

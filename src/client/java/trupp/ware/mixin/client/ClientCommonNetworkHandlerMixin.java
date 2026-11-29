@@ -20,12 +20,14 @@ import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.common.ClientCommonPacketListener;
 import net.minecraft.network.protocol.common.ClientboundResourcePackPushPacket;
 import net.minecraft.network.protocol.common.ServerboundResourcePackPacket;
+import net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket;
 import net.minecraft.network.protocol.game.ServerboundUseItemPacket;
 import trupp.ware.truppware.module.exploit.AntiResourcePack;
 import trupp.ware.TruppWareClient;
 import trupp.ware.event.events.EventPacket;
 import trupp.ware.event.events.PacketDih;
 import trupp.ware.event.events.Timing;
+import trupp.ware.util.PacketOrder;
 import trupp.ware.util.RotationUtil;
 
 @Mixin(ClientCommonPacketListenerImpl.class)
@@ -79,7 +81,17 @@ public abstract class ClientCommonNetworkHandlerMixin
         EventPacket event = new EventPacket(packet, PacketDih.OUTGOING);
         TruppWareClient.trupp.onEvent(event, Timing.PRE);
 
-        if(!event.isCanceled())
+        if(!event.isCanceled()) {
             original.call(connection, event.getPacket());
+
+            // A glide start that actually left is what PacketOrderE calls GLIDING. Stamp it here, at
+            // the one place every outgoing packet passes, so PacketOrder knows exactly which tick it
+            // landed in — whoever sent it, vanilla's own jump-to-glide included.
+            if (event.getPacket() instanceof ServerboundPlayerCommandPacket cmd
+                    && cmd.getAction() == ServerboundPlayerCommandPacket.Action.START_FALL_FLYING) {
+                LocalPlayer p = Minecraft.getInstance().player;
+                if (p != null) PacketOrder.lastGlideStartTick = p.tickCount;
+            }
+        }
     }
 }

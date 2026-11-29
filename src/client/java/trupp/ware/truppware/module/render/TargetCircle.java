@@ -2,7 +2,7 @@ package trupp.ware.truppware.module.render;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.util.Mth;
-import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.entity.LivingEntity;
 import trupp.ware.event.Event;
 import trupp.ware.event.events.EventWorldRender;
 import trupp.ware.event.events.Timing;
@@ -39,7 +39,7 @@ public class TargetCircle extends Module {
 
         // Only when Aura is locked onto a (live) target.
         if (!Aura.enabled) return;
-        Player target = Aura.currentTarget;
+        LivingEntity target = Aura.currentTarget;
         if (target == null || target.isRemoved() || target.isDeadOrDying()) return;
 
         float pt = event.getPartialTick();

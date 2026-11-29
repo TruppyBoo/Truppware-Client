@@ -144,6 +144,42 @@ public class Render3DUtil {
         edge(vc, m, x0, y0, z1, x0, y1, z1, r, g, b, a, lineWidth);
     }
 
+    /**
+     * Fills an axis-aligned box with a translucent colour, through walls. No-op if the quad type
+     * couldn't be built on this setup.
+     *
+     * @param color ARGB (include alpha — keep it low, it's a fill)
+     */
+    public static void fillBox(EventWorldRender e, AABB box, int color) {
+        RenderType type = EspRenderType.quads();
+        if (type == null) return;
+        Vec3 cam = e.getCameraPos();
+        VertexConsumer vc = e.getBufferSource().getBuffer(type);
+        Matrix4f m = e.getPoseStack().last().pose();
+        float a = ((color >> 24) & 0xFF) / 255f;
+        float r = ((color >> 16) & 0xFF) / 255f;
+        float g = ((color >> 8)  & 0xFF) / 255f;
+        float b = ( color        & 0xFF) / 255f;
+        float x0 = (float) (box.minX - cam.x), y0 = (float) (box.minY - cam.y), z0 = (float) (box.minZ - cam.z);
+        float x1 = (float) (box.maxX - cam.x), y1 = (float) (box.maxY - cam.y), z1 = (float) (box.maxZ - cam.z);
+        quad(vc, m, x0, y0, z0, x1, y0, z0, x1, y0, z1, x0, y0, z1, r, g, b, a);   // bottom
+        quad(vc, m, x0, y1, z0, x0, y1, z1, x1, y1, z1, x1, y1, z0, r, g, b, a);   // top
+        quad(vc, m, x0, y0, z0, x0, y1, z0, x1, y1, z0, x1, y0, z0, r, g, b, a);   // north
+        quad(vc, m, x0, y0, z1, x1, y0, z1, x1, y1, z1, x0, y1, z1, r, g, b, a);   // south
+        quad(vc, m, x0, y0, z0, x0, y0, z1, x0, y1, z1, x0, y1, z0, r, g, b, a);   // west
+        quad(vc, m, x1, y0, z0, x1, y1, z0, x1, y1, z1, x1, y0, z1, r, g, b, a);   // east
+    }
+
+    private static void quad(VertexConsumer vc, Matrix4f m,
+                             float ax, float ay, float az, float bx, float by, float bz,
+                             float cx, float cy, float cz, float dx, float dy, float dz,
+                             float r, float g, float b, float a) {
+        vc.addVertex(m, ax, ay, az).setColor(r, g, b, a);
+        vc.addVertex(m, bx, by, bz).setColor(r, g, b, a);
+        vc.addVertex(m, cx, cy, cz).setColor(r, g, b, a);
+        vc.addVertex(m, dx, dy, dz).setColor(r, g, b, a);
+    }
+
     /** Draws a single line between two world points. */
     public static void drawLine(EventWorldRender e, double x0, double y0, double z0,
                                 double x1, double y1, double z1, int color, float lineWidth) {

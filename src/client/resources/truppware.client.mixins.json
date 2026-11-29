@@ -3,12 +3,13 @@
 	"package": "trupp.ware.mixin.client",
 	"compatibilityLevel": "JAVA_21",
 	"client": [
-		"ExampleClientMixin", "KeybindMixin", "TickMixin", "GuiMixin",
+		"ExampleClientMixin", "KeybindMixin", "TickMixin", "GuiMixin", "LivingEntityAccessor",
 		"KeyMappingMixin", "LivingEntityRendererMixin", "RenderTypeAccessor", "GameRendererMixin",
 		"ClientCommonNetworkHandlerMixin", "ClientConnectionMixin",
 		"ClientPlayerEntityMixin", "MultiPlayerGameModeMixin", "MixinKeyboardInput", "ClientPacketListenerMixin",
 		"MixinPlayer", "AnimationMixin", "KeyboardInputMixin", "EntityMixin", "LivingEntityMixin", "MixinLocalPlayer",
-		"CameraMixin", "BlockXRayMixin"
+		"CameraMixin", "BlockXRayMixin", "ClientLevelMixin", "LocalPlayerAccessor", "ClientLevelAccessor",
+		"TitleScreenMixin", "AbstractButtonMixin", "AbstractWidgetAccessor", "EntityRendererMixin", "ItemStackMixin"
 	],
 	"injectors": {
 		"defaultRequire": 1

@@ -8,6 +8,7 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import trupp.ware.truppware.module.COMBAT.Velocity;
 import trupp.ware.TruppWareClient;
 import trupp.ware.event.events.EventNoSlow;
 import trupp.ware.event.events.EventTick;
@@ -17,6 +18,13 @@ import trupp.ware.truppware.module.Module;
 
 @Mixin(LocalPlayer.class)
 public class MixinLocalPlayer {
+
+    /** Velocity Grim2371 freezes the player — no movement, no movement packets — until the server answers. */
+    @Inject(method = "tick", at = @At("HEAD"), cancellable = true)
+    private void truppware$velocityFreeze(CallbackInfo ci) {
+        // TickBase: a banked tick — the player doesn't run, so nothing goes out for it.
+        if (Velocity.freezePlayer() || trupp.ware.truppware.module.COMBAT.TickBase.frozen()) ci.cancel();
+    }
 
 
 

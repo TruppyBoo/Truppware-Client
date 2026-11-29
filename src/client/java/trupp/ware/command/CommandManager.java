@@ -1,6 +1,7 @@
 package trupp.ware.command;
 
 import net.minecraft.network.protocol.game.ServerboundChatPacket;
+import trupp.ware.command.commands.AimCommand;
 import trupp.ware.command.commands.BindCommand;
 import trupp.ware.command.commands.ConfigCommand;
 import trupp.ware.command.commands.ToggleCommand;
@@ -21,6 +22,7 @@ public class CommandManager {
         commands.add(new ToggleCommand());
         commands.add(new ConfigCommand());
         commands.add(new BindCommand());
+        commands.add(new AimCommand());
     }
 
     public void onEvent(Event e) {

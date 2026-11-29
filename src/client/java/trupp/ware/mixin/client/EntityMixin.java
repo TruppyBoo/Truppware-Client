@@ -12,6 +12,7 @@ import trupp.ware.TruppWareClient;
 import trupp.ware.event.events.EventTick;
 import trupp.ware.event.events.Timing;
 import trupp.ware.truppware.module.COMBAT.Aura;
+import trupp.ware.truppware.module.modules.MOVEMENT.TargetStrafe;
 import trupp.ware.truppware.module.player.Scaffold;
 import trupp.ware.truppware.module.render.Freecam;
 import trupp.ware.util.RotationUtil;
@@ -54,11 +55,13 @@ public class EntityMixin {
 
         // Gate on the central 'active' flag so the move-fix keeps running through the smooth-out
         // and eases (serverYaw eases back to real) instead of cutting out and lurching.
-        if (!RotationUtil.active) return;
+        // TargetStrafe Blatant steers the move itself, rotation or not.
+        float steer = TargetStrafe.steerYaw();
+        if (!RotationUtil.active && Float.isNaN(steer)) return;
 
         truppware$storedYaw = player.getYRot();
         truppware$applying  = true;
-        player.setYRot(RotationUtil.serverYaw);
+        player.setYRot(Float.isNaN(steer) ? RotationUtil.serverYaw : steer);
     }
 
     @Inject(method = "moveRelative", at = @At("RETURN"))

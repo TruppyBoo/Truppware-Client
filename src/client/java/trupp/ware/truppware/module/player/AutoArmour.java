@@ -2,8 +2,8 @@ package trupp.ware.truppware.module.player;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.inventory.ClickType;
-import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import trupp.ware.event.Event;
@@ -11,146 +11,104 @@ import trupp.ware.event.events.EventTick;
 import trupp.ware.event.events.Timing;
 import trupp.ware.truppware.module.Category;
 import trupp.ware.truppware.module.Module;
+import trupp.ware.truppware.module.COMBAT.AutoChestplate;
+import trupp.ware.truppware.module.settings.BooleanSetting;
+import trupp.ware.truppware.module.settings.ModeSetting;
 import trupp.ware.truppware.module.settings.NumberSetting;
-import trupp.ware.util.TimerUtil;
+import trupp.ware.util.InvUtil;
+import trupp.ware.util.ItemScore;
 
+import java.util.List;
+
+/**
+ * Wears the best armour you have.
+ *
+ * <p>"Best" is scored from the real numbers ({@link ItemScore}): armour points, toughness (so
+ * netherite beats diamond), knockback resistance and Protection, with a piece about to break
+ * counting for much less. It works on any armour the game gives stats to — turtle helmets and modded
+ * pieces included — and leaves alone what isn't armour, like a pumpkin on your head.</p>
+ *
+ * <p>Swapping never needs a free slot: a hotbar piece goes on with one swap click, a piece from the
+ * main inventory is picked up, swapped with what you're wearing, and the old piece put down where
+ * the new one was. One piece per click cycle, paced with InventoryManager so the two never click
+ * over each other.</p>
+ *
+ * <p>It won't take off an elytra you're wearing (KeepElytra — AutoChestplate and ElytraHop rely on
+ * it staying put), won't touch a piece with Curse of Binding on (it can't come off), and won't put
+ * one on (AvoidBinding).</p>
+ */
 public class AutoArmour extends Module {
 
     private final Minecraft mc = Minecraft.getInstance();
-    private final TimerUtil timer = new TimerUtil();
 
-    public NumberSetting delay = new NumberSetting("Delay", 50, 500, 150, 10);
+    /** OpenInv: only with your inventory open, as a player would. Silent: any time no other screen is up. */
+    public ModeSetting mode = new ModeSetting("Mode", List.of("OpenInv", "Silent"));
+    public NumberSetting minDelay = new NumberSetting("MinDelay", 0, 1000, 100, 10);
+    public NumberSetting maxDelay = new NumberSetting("MaxDelay", 0, 1000, 200, 10);
+    /** Silent: only while you aren't pressing a movement key. */
+    public BooleanSetting stillOnly = new BooleanSetting("StillOnly", true);
+    public BooleanSetting keepElytra = new BooleanSetting("KeepElytra", true);
+    public BooleanSetting avoidBinding = new BooleanSetting("AvoidBinding", true);
+
+    private static final EquipmentSlot[] SLOTS = {EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET};
+    /** A new piece has to beat the worn one by at least this, so near-equal pieces don't swap back and forth. */
+    private static final double MARGIN = 0.01;
 
     public AutoArmour() {
         super("AutoArmour", Category.PLAYER, "Automatically equips best armor", -1);
-        addSettings(delay);
-    }
-
-    private boolean fitsSlot(ItemStack stack, int containerArmorSlot) {
-        if (stack.isEmpty()) return false;
-        Item item = stack.getItem();
-        return switch (containerArmorSlot) {
-            case 5 -> item == Items.NETHERITE_HELMET    || item == Items.DIAMOND_HELMET     ||
-                    item == Items.IRON_HELMET          || item == Items.GOLDEN_HELMET      ||
-                    item == Items.CHAINMAIL_HELMET     || item == Items.LEATHER_HELMET;
-            case 6 -> item == Items.NETHERITE_CHESTPLATE || item == Items.DIAMOND_CHESTPLATE ||
-                    item == Items.IRON_CHESTPLATE       || item == Items.GOLDEN_CHESTPLATE  ||
-                    item == Items.CHAINMAIL_CHESTPLATE  || item == Items.LEATHER_CHESTPLATE;
-            case 7 -> item == Items.NETHERITE_LEGGINGS  || item == Items.DIAMOND_LEGGINGS   ||
-                    item == Items.IRON_LEGGINGS         || item == Items.GOLDEN_LEGGINGS    ||
-                    item == Items.CHAINMAIL_LEGGINGS    || item == Items.LEATHER_LEGGINGS;
-            case 8 -> item == Items.NETHERITE_BOOTS     || item == Items.DIAMOND_BOOTS      ||
-                    item == Items.IRON_BOOTS            || item == Items.GOLDEN_BOOTS       ||
-                    item == Items.CHAINMAIL_BOOTS       || item == Items.LEATHER_BOOTS;
-            default -> false;
-        };
-    }
-
-    private int getDefense(ItemStack stack, int containerArmorSlot) {
-        if (stack.isEmpty()) return 0;
-        Item item = stack.getItem();
-        return switch (containerArmorSlot) {
-            case 5 ->
-                    item == Items.NETHERITE_HELMET    ? 3 :
-                            item == Items.DIAMOND_HELMET      ? 3 :
-                                    item == Items.IRON_HELMET         ? 2 :
-                                            item == Items.GOLDEN_HELMET       ? 2 :
-                                                    item == Items.CHAINMAIL_HELMET    ? 2 :
-                                                            item == Items.LEATHER_HELMET      ? 1 : 0;
-            case 6 ->
-                    item == Items.NETHERITE_CHESTPLATE ? 8 :
-                            item == Items.DIAMOND_CHESTPLATE   ? 8 :
-                                    item == Items.IRON_CHESTPLATE      ? 6 :
-                                            item == Items.GOLDEN_CHESTPLATE    ? 5 :
-                                                    item == Items.CHAINMAIL_CHESTPLATE ? 5 :
-                                                            item == Items.LEATHER_CHESTPLATE   ? 3 : 0;
-            case 7 ->
-                    item == Items.NETHERITE_LEGGINGS  ? 6 :
-                            item == Items.DIAMOND_LEGGINGS    ? 6 :
-                                    item == Items.IRON_LEGGINGS       ? 5 :
-                                            item == Items.GOLDEN_LEGGINGS     ? 3 :
-                                                    item == Items.CHAINMAIL_LEGGINGS  ? 4 :
-                                                            item == Items.LEATHER_LEGGINGS    ? 2 : 0;
-            case 8 ->
-                    item == Items.NETHERITE_BOOTS     ? 3 :
-                            item == Items.DIAMOND_BOOTS       ? 3 :
-                                    item == Items.IRON_BOOTS          ? 2 :
-                                            item == Items.GOLDEN_BOOTS        ? 1 :
-                                                    item == Items.CHAINMAIL_BOOTS     ? 1 :
-                                                            item == Items.LEATHER_BOOTS       ? 1 : 0;
-            default -> 0;
-        };
-    }
-
-    private int findEmptySlot(LocalPlayer player) {
-        // Look for empty slot in main inventory (9-35) first, then hotbar (36-44)
-        for (int i = 9; i <= 44; i++) {
-            if (player.inventoryMenu.getSlot(i).getItem().isEmpty()) return i;
-        }
-        return -1;
+        addSettings(mode, minDelay, maxDelay, stillOnly, keepElytra, avoidBinding);
     }
 
     @Override
     public void onEvent(Event e, Timing time) {
-        if (!(e instanceof EventTick)) return;
-        if (mc.player == null || mc.level == null) return;
-        if (mc.screen == null) return;
-        if (!timer.hasElapsed((long) delay.getNum())) return;
+        if (!(e instanceof EventTick) || time != Timing.PRE) return;
+        LocalPlayer p = mc.player;
+        if (p == null || mc.level == null) return;
+        if (AutoChestplate.swapping) return;   // mid elytra/chestplate swap — not ours to touch
+        boolean openInv = mode.getCurrentMode().equals("OpenInv");
+        if (!InvUtil.canClick(openInv, !openInv && stillOnly.isEnabled())) return;
 
-        LocalPlayer player = mc.player;
-        int[] armorSlots = {5, 6, 7, 8};
+        for (EquipmentSlot slot : SLOTS) {
+            ItemStack worn = p.getItemBySlot(slot);
+            if (!worn.isEmpty() && ItemScore.binding(worn)) continue;           // stuck on
+            if (slot == EquipmentSlot.CHEST && worn.is(Items.ELYTRA) && keepElytra.isEnabled()) continue;
 
-        for (int armorSlot : armorSlots) {
-            ItemStack current = player.inventoryMenu.getSlot(armorSlot).getItem();
-            int currentDefense = getDefense(current, armorSlot);
-            // Find best armor in inventory
-            int bestSlot = -1;
-            int bestDefense = currentDefense;
+            double wornScore = worn.isEmpty() ? Double.NEGATIVE_INFINITY : ItemScore.armor(worn, slot)
+                    - (ItemScore.lowDurability(worn) ? 3 : 0);
 
-            for (int i = 9; i <= 44; i++) {
-                ItemStack stack = player.inventoryMenu.getSlot(i).getItem();
-                if (!fitsSlot(stack, armorSlot)) continue;
-
-                int defense = getDefense(stack, armorSlot);
-                if (defense > bestDefense) {
-                    bestDefense = defense;
-                    bestSlot = i;
-                }
+            int best = -1;
+            double bestScore = wornScore + MARGIN;
+            for (int i = 0; i < 36; i++) {
+                ItemStack s = p.getInventory().getItem(i);
+                ItemScore.Kind k = ItemScore.kind(s);
+                if (!k.armor() || k.slot() != slot) continue;
+                if (avoidBinding.isEnabled() && ItemScore.binding(s)) continue;
+                double sc = ItemScore.armor(s, slot) - (ItemScore.lowDurability(s) ? 3 : 0);
+                if (sc > bestScore) { bestScore = sc; best = i; }
             }
+            if (best < 0) continue;
 
-            if (bestSlot == -1) continue;
+            equip(slot, worn, best);
+            InvUtil.clicked(minDelay.getNum(), Math.max(minDelay.getNum(), maxDelay.getNum()));
+            return;   // one piece per cycle
+        }
+    }
 
-            // If current armor exists and is worse — unequip it first
-            if (!current.isEmpty()) {
-                int emptySlot = findEmptySlot(player);
-                if (emptySlot == -1) {
-                    // No room — skip this slot
-                    continue;
-                }
-
-                // Shift-click current armor off into inventory
-                mc.gameMode.handleInventoryMouseClick(
-                        player.inventoryMenu.containerId,
-                        armorSlot,
-                        0,
-                        ClickType.QUICK_MOVE,
-                        player
-                );
-                timer.reset();
-                return; // Wait next tick to equip the new piece
-            }
-
-            // Slot is empty — equip best armor
-            mc.gameMode.handleInventoryMouseClick(
-                    player.inventoryMenu.containerId,
-                    bestSlot,
-                    0,
-                    ClickType.QUICK_MOVE,
-                    player
-            );
-
-            timer.reset();
-            return;
+    /** Put inventory slot {@code from} on, sending whatever was worn back to where it came from. */
+    private void equip(EquipmentSlot slot, ItemStack worn, int from) {
+        int armorSlot = InvUtil.armorMenuSlot(slot);
+        int src = InvUtil.menuSlot(from);
+        if (worn.isEmpty()) {
+            // Shift-click: the game puts armour straight into its empty slot.
+            InvUtil.click(src, 0, ClickType.QUICK_MOVE);
+        } else if (from < 9) {
+            // From the hotbar: one click swaps it with what's worn.
+            InvUtil.click(armorSlot, from, ClickType.SWAP);
+        } else {
+            // From the main inventory: pick it up, swap it onto the slot, put the old piece down.
+            InvUtil.click(src, 0, ClickType.PICKUP);
+            InvUtil.click(armorSlot, 0, ClickType.PICKUP);
+            InvUtil.click(src, 0, ClickType.PICKUP);
         }
     }
 }

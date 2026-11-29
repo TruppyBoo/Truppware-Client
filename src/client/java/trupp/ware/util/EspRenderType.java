@@ -16,6 +16,21 @@ public class EspRenderType {
 
     private static RenderType linesNoDepth;
     private static boolean failed;
+    private static RenderType quadsNoDepth;
+    private static boolean quadsFailed;
+
+    /** Translucent coloured quads, also through walls — for filled ESP boxes. Null if it can't be built. */
+    public static RenderType quads() {
+        if (quadsNoDepth == null && !quadsFailed) {
+            try {
+                quadsNoDepth = buildFrom(RenderPipelines.DEBUG_QUADS, "esp_quads", false);
+            } catch (Throwable t) {
+                t.printStackTrace();
+                quadsFailed = true;
+            }
+        }
+        return quadsNoDepth;
+    }
 
     public static RenderType lines() {
         if (linesNoDepth == null && !failed) {
@@ -36,14 +51,17 @@ public class EspRenderType {
     }
 
     private static RenderType build() {
-        RenderPipeline base = RenderPipelines.LINES;
+        return buildFrom(RenderPipelines.LINES, "esp_lines", true);
+    }
 
+    /** {@code base} with depth testing off (and, for quads, no culling so every face shows). */
+    private static RenderType buildFrom(RenderPipeline base, String name, boolean keepCull) {
         RenderPipeline.Builder b = RenderPipeline.builder()
-                .withLocation(Identifier.fromNamespaceAndPath("truppware", "pipeline/esp_lines"))
+                .withLocation(Identifier.fromNamespaceAndPath("truppware", "pipeline/" + name))
                 .withVertexShader(base.getVertexShader())
                 .withFragmentShader(base.getFragmentShader())
                 .withVertexFormat(base.getVertexFormat(), base.getVertexFormatMode())
-                .withCull(base.isCull())
+                .withCull(keepCull && base.isCull())
                 .withDepthWrite(false)
                 .withColorWrite(base.isWriteColor(), base.isWriteAlpha())
                 .withColorLogic(base.getColorLogic())
@@ -71,6 +89,6 @@ public class EspRenderType {
                 .bufferSize(RenderType.SMALL_BUFFER_SIZE)
                 .createRenderSetup();
 
-        return RenderTypeAccessor.truppware$create("truppware_esp_lines", setup);
+        return RenderTypeAccessor.truppware$create("truppware_" + name, setup);
     }
 }

@@ -133,8 +133,38 @@ public class ClickGui extends Screen {
 
     private float settingsHeight(Module m) {
         float h = 0;
-        for (Setting s : m.getSettings()) h += (s instanceof ModeSetting) ? MODE_H : SETTING_H;
+        for (Setting s : m.getSettings()) h += settingHeight(s);
         return h * expandProgress(m);
+    }
+
+    // ── Mode chips ───────────────────────────────────────────────────────────
+    //
+    // A mode setting's options are chips that WRAP onto as many rows as they need. They used to sit
+    // on one row and simply stop at the panel edge — every option past the first few was never
+    // drawn, so a setting with many modes looked like it only had three.
+
+    private static final float SET_W = PANEL_W - PAD * 2 - 6;
+    private static final float CHIP_H = 9, CHIP_GAP = 2;
+
+    private float chipW(String mode) {
+        return tw(Fonts.MEDIUM, mode, S_CHIP) + 6;
+    }
+
+    private int chipRows(ModeSetting m) {
+        int rows = 1;
+        float cx = 0;
+        for (String mode : m.getModes()) {
+            float cw = chipW(mode);
+            if (cx > 0 && cx + cw > SET_W) { rows++; cx = 0; }
+            cx += cw + CHIP_GAP;
+        }
+        return rows;
+    }
+
+    /** Label, then a row of chips per {@link #chipRows} — one row is the old MODE_H exactly. */
+    private float settingHeight(Setting s) {
+        if (s instanceof ModeSetting m) return MODE_H + (chipRows(m) - 1) * (CHIP_H + CHIP_GAP);
+        return SETTING_H;
     }
 
     /** Total height every row of this category wants, settings included. */
@@ -275,7 +305,7 @@ public class ClickGui extends Screen {
                     float ex = expandProgress(m);
                     float sy = ry;
                     for (Setting s : m.getSettings()) {
-                        float h = (s instanceof ModeSetting) ? MODE_H : SETTING_H;
+                        float h = settingHeight(s);
                         if (sy + h > bodyTop && sy < panelBot) {
                             renderSetting(g, s, x + PAD + 3, PANEL_W - PAD * 2 - 6, sy, dt, ex);
                         }
@@ -335,14 +365,14 @@ public class ClickGui extends Screen {
             txt(g, Fonts.MEDIUM, s.name, x, y + 1, Theme.alpha(Theme.TEXT_DIM, reveal), S_SET);
             float cx = x, cy = y + 9;
             for (String mode : m.getModes()) {
-                float cw = tw(Fonts.MEDIUM, mode, S_CHIP) + 6;
-                if (cx + cw > x + w) break;
+                float cw = chipW(mode);
+                if (cx > x && cx + cw > x + w) { cx = x; cy += CHIP_H + CHIP_GAP; }   // wrap
                 boolean sel = mode.equals(m.getCurrentMode());
-                round(g, cx, cy, cx + cw, cy + 9, 3,
+                round(g, cx, cy, cx + cw, cy + CHIP_H, 3,
                         Theme.alpha(sel ? 0x59E87CC8 : 0x40241D30, reveal));
                 txt(g, sel ? Fonts.SEMIBOLD : Fonts.MEDIUM, mode, cx + 3, cy + 2,
                         Theme.alpha(sel ? Theme.ACCENT : Theme.TEXT_FAINT, reveal), S_CHIP);
-                cx += cw + 2;
+                cx += cw + CHIP_GAP;
             }
 
         } else if (s instanceof NumberSetting n) {
@@ -429,7 +459,7 @@ public class ClickGui extends Screen {
                 if (revealed > 0.5f) {
                     float sy = ry;
                     for (Setting s : m.getSettings()) {
-                        float h = (s instanceof ModeSetting) ? MODE_H : SETTING_H;
+                        float h = settingHeight(s);
                         if (sy - ry >= revealed) break;
                         if (in(mx, my, x + PAD, sy, PANEL_W - PAD * 2, h)) {
                             handleSettingClick(s, mx, my, x + PAD + 3, PANEL_W - PAD * 2 - 6, sy);
@@ -450,12 +480,15 @@ public class ClickGui extends Screen {
         if (s instanceof BooleanSetting b) {
             b.setEnabled(!b.isEnabled());
         } else if (s instanceof ModeSetting m) {
-            float cx = x;
+            // The same wrapping walk the renderer does, so a click lands on the chip drawn there.
+            float cx = x, cy = y + 9;
             for (String mode : m.getModes()) {
-                float cw = tw(Fonts.MEDIUM, mode, S_CHIP) + 6;
-                if (in(mx, my, cx, y + 9, cw, 9)) { m.setMode(mode); return; }
-                cx += cw + 2;
+                float cw = chipW(mode);
+                if (cx > x && cx + cw > x + w) { cx = x; cy += CHIP_H + CHIP_GAP; }
+                if (in(mx, my, cx, cy, cw, CHIP_H)) { m.setMode(mode); return; }
+                cx += cw + CHIP_GAP;
             }
+            // Between chips, or on the label: next mode, as before.
             m.cycle();
         } else if (s instanceof NumberSetting n) {
             sliderTrackX = x;

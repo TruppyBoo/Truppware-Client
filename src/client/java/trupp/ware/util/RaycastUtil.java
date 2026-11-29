@@ -43,7 +43,8 @@ public class RaycastUtil {
 
         List<Entity> entities = mc.level.getEntities(
                 player, sweepBox,
-                e -> e instanceof LivingEntity && e.isAlive() && !e.isSpectator()
+                // Not the ghosts: they exist only on this client, so an attack on one goes nowhere.
+                e -> e instanceof LivingEntity && !(e instanceof GhostPlayer) && e.isAlive() && !e.isSpectator()
         );
 
         EntityHitResult closest     = null;

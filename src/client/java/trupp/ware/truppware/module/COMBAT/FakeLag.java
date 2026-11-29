@@ -15,6 +15,7 @@ import trupp.ware.truppware.module.Module;
 import trupp.ware.truppware.module.settings.BooleanSetting;
 import trupp.ware.truppware.module.settings.ModeSetting;
 import trupp.ware.truppware.module.settings.NumberSetting;
+import trupp.ware.util.GhostPlayer;
 import trupp.ware.util.Render3DUtil;
 import trupp.ware.util.TimerUtil;
 import java.util.ArrayList;
@@ -52,6 +53,8 @@ public class FakeLag extends Module {
     /** Last position the SERVER actually knows about — i.e. the position in the most recent move
      *  packet that was really transmitted (not one still sitting in the buffer). Rendered as a box. */
     public static Vec3 serverPos = null;
+    /** The rotation the server last received from us. NaN until a packet carrying one goes out. */
+    public static float serverYaw = Float.NaN, serverPitch = Float.NaN;
 
     // Normal  = buffer OUTGOING only (the server sees you in the past).
     // Dynamic = buffer both directions: outgoing AND the incoming entity-movement packets, so enemies
@@ -63,10 +66,15 @@ public class FakeLag extends Module {
     public BooleanSetting flushOnHit = new BooleanSetting("FlushOnHit", true);
     // Draw a box where the server currently thinks you are (updates each time packets are flushed).
     public BooleanSetting showServerPos = new BooleanSetting("ShowServerPos", true);
+    /**
+     * Lag all the time, not just with a player within Range. Everything else is the same — the
+     * delay cycle, FlushOnHit, flushing on knockback and explosions, Dynamic holding other players.
+     */
+    public BooleanSetting always = new BooleanSetting("Always", false);
 
     public FakeLag() {
         super("FakeLag", Category.COMBAT, "Buffers outgoing packets to simulate lag", GLFW.GLFW_KEY_UNKNOWN);
-        addSettings(mode, range, minDelay, maxDelay, flushOnHit, showServerPos);
+        addSettings(mode, always, range, minDelay, maxDelay, flushOnHit, showServerPos);
         currentDelay = pickDelay();
     }
 
@@ -143,10 +151,14 @@ public class FakeLag extends Module {
 
     /** Record the position the server will know about from a move packet that's actually beingwad sent. */
     private static void notePos(Packet<?> packet) {
-        if (packet instanceof ServerboundMovePlayerPacket move
-                && (move instanceof ServerboundMovePlayerPacket.Pos
-                    || move instanceof ServerboundMovePlayerPacket.PosRot)) {
+        if (!(packet instanceof ServerboundMovePlayerPacket move)) return;
+        if (move instanceof ServerboundMovePlayerPacket.Pos
+                || move instanceof ServerboundMovePlayerPacket.PosRot) {
             serverPos = new Vec3(move.getX(0), move.getY(0), move.getZ(0));
+        }
+        if (move.hasRotation()) {
+            serverYaw = move.getYRot(serverYaw);
+            serverPitch = move.getXRot(serverPitch);
         }
     }
 
@@ -159,8 +171,11 @@ public class FakeLag extends Module {
 
     @Override
     public void onEvent(Event e, Timing time) {
+        if (e instanceof EventTick && time == Timing.POST) {
+            updateGhost();
+            return;
+        }
         if (e instanceof EventTick) {
-            if(time == Timing.POST) return;
             if (mc.player == null || mc.level == null) {
                 hardReset();
                 return;
@@ -173,7 +188,7 @@ public class FakeLag extends Module {
             // the buffer is empty, which in Normal mode it always is.
             releaseIncomingDue();
 
-            boolean nearPlayer = isNearPlayer();
+            boolean nearPlayer = always.isEnabled() || isNearPlayer();
             if (nearPlayer && !wasNearPlayer) {
                 burstTimer.reset();
                 currentDelay = pickDelay(); // pick fresh delay when we enter range
@@ -250,7 +265,7 @@ public class FakeLag extends Module {
                 // Runs LAST, so every safety case above still passes through untouched. This is on the
                 // NETWORK thread: we only enqueue here and never call a handler — the replay happens on
                 // the main thread in releaseIncomingDue().
-                if (isDynamic() && !replaying && wasNearPlayer && holdableIncoming(packet)) {
+                if (isDynamic() && !replaying && !e.canceled && wasNearPlayer && holdableIncoming(packet)) {
                     if (incomingQueue.size() >= MAX_INCOMING_HELD) return;   // over cap -> let it through
                     incomingQueue.add(new HeldIncoming(packet, System.currentTimeMillis()));
                     e.canceled = true;
@@ -269,15 +284,51 @@ public class FakeLag extends Module {
             }
         }
 
-        if (e instanceof EventWorldRender event) {
-            if (!showServerPos.isEnabled() || mc.player == null) return;
-            Vec3 sp = serverPos != null ? serverPos : mc.player.position();
-            double w = mc.player.getBbWidth() / 2.0;
-            double h = mc.player.getBbHeight();
-            AABB box = new AABB(sp.x - w, sp.y, sp.z - w, sp.x + w, sp.y + h, sp.z + w);
-            // Red box = where the server currently thinks you are (lags behind you while buffering).
-            Render3DUtil.drawBox(event, box, 0xFFFF3030, 1.6f);
+    }
+
+    // ── Server-position ghost ────────────────────────────────────────────────
+
+    /**
+     * Show a copy of you where the server thinks you are, while FakeLag is actually holding.
+     *
+     * <p>Keyed off the queue rather than distance on purpose. Even with nothing held, the last
+     * position the server got trails you by about a tick of movement — a third of a block sprinting,
+     * more on an elytra — so a distance threshold would flicker the ghost in and out of your own
+     * body. Holding packets is the only time the server is genuinely somewhere else.</p>
+     *
+     * <p>Runs on the tick's POST, after the world has ticked the ghost: the world has just recorded
+     * its previous position, so setting the new one now gives render interpolation a clean
+     * start and end and it moves smoothly instead of hopping each tick.</p>
+     */
+    private GhostPlayer ghost;
+
+    private void updateGhost() {
+        Vec3 sp = serverPos;
+        boolean want = showServerPos.isEnabled() && mc.player != null && mc.level != null && sp != null
+                && !sharedQueue.isEmpty()
+                && sp.distanceToSqr(mc.player.position()) > 0.15 * 0.15;
+        if (!want) { removeGhost(); return; }
+
+        float yaw = Float.isNaN(serverYaw) ? mc.player.getYRot() : serverYaw;
+        float pitch = Float.isNaN(serverPitch) ? mc.player.getXRot() : serverPitch;
+
+        GhostPlayer g = ghost;
+        if (g == null || g.level() != mc.level || g.source() != mc.player) {
+            removeGhost();
+            g = new GhostPlayer(mc.level, mc.player, GhostPlayer.SELF_ID);
+            g.sync(sp, yaw, pitch);
+            g.setOldPosAndRot();   // first frame: no streak in from wherever it was constructed
+            mc.level.addEntity(g);
+            ghost = g;
+            return;
         }
+        g.sync(sp, yaw, pitch);
+    }
+
+    private void removeGhost() {
+        if (ghost == null) return;
+        ghost.despawn();   // after a world change it went with the old level; despawn knows
+        ghost = null;
     }
 
     private void hardReset() {
@@ -332,5 +383,6 @@ public class FakeLag extends Module {
         // next sends an absolute position for it.
         releaseAllIncoming();
         hardReset();
+        removeGhost();
     }
 }

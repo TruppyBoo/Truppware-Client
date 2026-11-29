@@ -2,7 +2,6 @@ package trupp.ware.truppware.module;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.Component;
-import trupp.ware.TruppWareClient;
 import trupp.ware.event.Event;
 import trupp.ware.event.events.Timing;
 import trupp.ware.truppware.module.settings.Setting;
@@ -74,8 +73,15 @@ public class Module{
 
     }
 
+    /**
+     * Default: do nothing. Modules that react to events override this.
+     *
+     * <p>This used to log every event it received. Any module that works purely through static state
+     * — AntiResourcePack and ShieldDestroyer both do — never overrides it, so while enabled it logged
+     * every single packet in and out. At packet rates that floods the log fast enough to crash the
+     * game. A module with nothing to do on an event should simply do nothing.</p>
+     */
     public void onEvent(Event e, Timing time){
-        TruppWareClient.trupp.logger.info(e.name + e.time);
     }
 
 

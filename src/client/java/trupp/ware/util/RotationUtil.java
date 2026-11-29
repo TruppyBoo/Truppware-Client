@@ -6,6 +6,7 @@ import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
 import net.minecraft.world.phys.Vec3;
 import trupp.ware.event.Event;
 import trupp.ware.event.events.EventMovementFix;
+import trupp.ware.event.events.EventMovementInput;
 import trupp.ware.event.events.EventPacket;
 import trupp.ware.event.events.PacketDih;
 import trupp.ware.event.events.Timing;
@@ -35,6 +36,21 @@ public class RotationUtil {
 
     /** A module called {@link #set} this frame (i.e. it is actively aiming). */
     private static boolean claimed;
+
+    /**
+     * A rotation to DRAW this frame instead of the one being sent — for a module that turns once a
+     * tick (Aura Neural) and wants the model to glide between ticks the way vanilla draws everyone
+     * else, while the packets keep the exact per-tick value.
+     */
+    private static boolean renderOverride;
+    private static float overrideYaw, overridePitch;
+
+    /** Call after {@link #set}, each frame. Only affects how the model is drawn. */
+    public static void setRender(float yaw, float pitch) {
+        overrideYaw = yaw;
+        overridePitch = pitch;
+        renderOverride = true;
+    }
 
     /**
      * The rotation the last crosshair pick ran with — i.e. the exact rotation that produced the
@@ -114,11 +130,13 @@ public class RotationUtil {
         var p = mc.player;
         if (p == null) { active = false; claimed = false; return; }
 
+        boolean drawOverride = renderOverride;
+        renderOverride = false;
         if (claimed) {            // a module is driving the rotation this frame -> aim everything
             claimed = false;
-            renderHeadYaw = serverYaw;
-            renderBodyYaw = serverYaw;
-            renderPitch   = serverPitch;
+            renderHeadYaw = drawOverride ? overrideYaw : serverYaw;
+            renderBodyYaw = renderHeadYaw;
+            renderPitch   = drawOverride ? overridePitch : serverPitch;
             return;
         }
         if (!active) {            // idle — track the real rotation
@@ -177,6 +195,51 @@ public class RotationUtil {
         if (v >= 180f)  v -= 360f;
         if (v < -180f) v += 360f;
         return v;
+    }
+
+    /**
+     * This tick, let the keys mean what they would to someone really looking along the sent yaw — no
+     * rewrite. KnockbackDisplacement's one-tick flick: W stays forward, so the sprint (and its
+     * knockback) survives it. Set and cleared within the tick by whoever sets it.
+     */
+    public static boolean skipMoveFix = false;
+
+    /**
+     * While the sent yaw differs from where you look (including the smooth-out), rewrite WASD so you
+     * still move where you mean to: Grim simulates your movement with the sent yaw, so keys that mean
+     * "forward" to you have to mean forward along it. Off by itself when nothing is rotating.
+     */
+    public static void moveFix(EventMovementInput e) {
+        if (mc.player == null || !active || skipMoveFix) return;
+
+        DirectionalInput input = e.getDirectionalInput();
+        if (!input.isMoving()) return;
+
+        float forward = (input.isForward() ? 1f : 0f) - (input.isBackward() ? 1f : 0f);
+        float strafe  = (input.isLeft()    ? 1f : 0f) - (input.isRight()    ? 1f : 0f);
+
+        float mag = (float) Math.sqrt(forward * forward + strafe * strafe);
+        if (mag > 0) {
+            forward /= mag;
+            strafe  /= mag;
+        }
+
+        float clientYaw = mc.player.getYRot();
+        float diff      = (float) Math.toRadians(serverYaw - clientYaw);
+        double cos      = Math.cos(diff);
+        double sin      = Math.sin(diff);
+
+        float nf = (float) (forward * cos - strafe * sin);
+        float ns = (float) (forward * sin + strafe * cos);
+
+        final float DEADZONE = 0.35f;
+
+        e.setDirectionalInput(new DirectionalInput(
+                nf >  DEADZONE,
+                nf < -DEADZONE,
+                ns >  DEADZONE,
+                ns < -DEADZONE
+        ));
     }
 
     public static void applyMoveFix(EventMovementFix e, float serverYaw) {

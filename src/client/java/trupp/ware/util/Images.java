@@ -10,4 +10,7 @@ public class Images {
 
     /** Client logo shown on the HUD. Replace this PNG (or point at your own) to rebrand. */
     public static final ImageRenderer LOGO = new ImageRenderer("/assets/truppware/icon.png");
+
+    /** Soft round glow, white with a smooth falloff — tint it for halos, nebulae, blooms. */
+    public static final ImageRenderer GLOW = new ImageRenderer("/assets/truppware/menu/glow.png");
 }
